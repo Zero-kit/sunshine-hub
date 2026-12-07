@@ -1,6 +1,5 @@
 import { escapeInput, shortcutInput, shortcutRoute } from "./hub-shortcuts.js";
 import { desktopPointer, gameMouse } from "./hub-game-mouse.js";
-import { nativeMouse } from "./hub-native-mouse.js";
 import { networkReadout, receiveVideo } from "./hub-network.js";
 
 const element = (id) => document.getElementById(id);
@@ -56,16 +55,6 @@ let automaticTimer;
 const remoteMouseButtons = new Set();
 const localMouseButtons = new Set();
 const desktopMotion = desktopPointer(window);
-const native = nativeMouse(window, (state) => {
-  const notice = element("player-native-mouse-status");
-  notice.textContent = {
-    ready: "原生鼠标已连接",
-    permission: "请在 macOS「输入监控」授权原生鼠标，再点扩展重新连接。",
-    helper: "原生鼠标组件未连接，当前使用浏览器鼠标。",
-  }[state] || "";
-  notice.hidden = !notice.textContent;
-  if (state === "ready" && automaticMode === "game") tryAutomaticGameMouse();
-});
 
 try { preferences.value = localStorage.getItem("hub.player.shortcuts") === "raw" ? "raw" : "auto"; } catch {}
 try { gameMousePreferred = gameMousePreference !== null && localStorage.getItem(gameMousePreference) === "1"; } catch {}
@@ -225,8 +214,7 @@ function streamKeyboardFocused(target) {
 }
 
 function handlePlayerEscape(event) {
-  const canCapture = escapeCaptured || (game?.nativeCaptured() && !document.fullscreenElement);
-  if (!escapeKeys.handle(event, canCapture && streamKeyboardFocused(event.target))) return false;
+  if (!escapeKeys.handle(event, escapeCaptured && streamKeyboardFocused(event.target))) return false;
   event.preventDefault();
   event.stopImmediatePropagation();
   return true;
@@ -280,7 +268,6 @@ function updateCursor() {
   const inside = streamReady && !game?.waiting() && !document.hidden &&
     !document.pointerLockElement && overVideo(lastPointer);
   document.documentElement.classList.toggle("player-hide-cursor", Boolean(inside));
-  document.documentElement.classList.toggle("player-native-cursor", Boolean(game?.nativeCaptured()));
 }
 function restoreCursor() {
   lastPointer = null;
@@ -334,7 +321,6 @@ function selectAutomaticDesktopMouse() {
 }
 
 function lockedMouseMessage() {
-  if (game?.nativeCaptured() && !document.fullscreenElement) return "短按 Esc 发给游戏 · 长按 Esc 释放鼠标";
   return escapeCaptured ? "短按 Esc 发给游戏 · 长按 Esc 退出全屏" : "游戏鼠标已启用 · Esc 释放鼠标";
 }
 
@@ -349,11 +335,6 @@ function announceGameMouse(state) {
     unsupported: "此浏览器不支持锁定鼠标，请换用支持鼠标锁定的浏览器。",
   };
   clearTimeout(mouseStatusTimer);
-  if (game?.nativeCaptured()) {
-    toggle.hidden = true;
-  } else if (!document.pointerLockElement) {
-    toggle.hidden = false;
-  }
   if (state === "locked" && !automaticMouse) rememberGameMouse(true);
   mouseStatus.textContent = messages[state];
   const routineSwitch = automaticMouse && (state === "pending" || state === "locked" || state === "desktop");
@@ -613,7 +594,6 @@ function bindPlayer() {
       },
       send: (x, y) => input()?.sendMouseMove(x, y),
       announce: announceGameMouse,
-      native,
     });
     app.getStream()?.addInfoListener(followInfo);
     clearInterval(startupPolling);
@@ -681,10 +661,10 @@ function tryAutomaticGameMouse() {
   if (game && stable && !localMouseButtons.size && !remoteMouseButtons.size &&
       streamReady && !document.pointerLockElement && document.hasFocus() && !document.hidden &&
       menu.hidden && !interactive(document.activeElement) && overlay.classList.contains("modal-disabled") &&
-      (overStream || (!native.available() && streamKeyActivated && !lastPointer))) {
+      (overStream || (streamKeyActivated && !lastPointer))) {
     game.arm();
     const canResume = game.canResume();
-    if (canResume || (game.armedForCapture() && (native.available() || navigator.userActivation?.isActive))) {
+    if (canResume || (game.armedForCapture() && navigator.userActivation?.isActive)) {
       enableGameMouse();
     }
   }

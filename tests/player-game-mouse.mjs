@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { desktopPointer, gameMouse } from "../static/player-game-mouse.js";
 
-function player(request, initialMode = "follow", native) {
+function player(request, initialMode = "follow") {
   const document = new EventTarget();
   document.pointerLockElement = null;
   const surface = { requestPointerLock: request };
@@ -22,7 +22,6 @@ function player(request, initialMode = "follow", native) {
     setMode: (next) => { mode = next; modes.push(next); },
     send: (x, y) => movements.push([x, y]),
     announce: (state) => states.push(state),
-    native,
     now: () => time,
   });
   return { mouse, document, surface, changeLock, states, modes, movements,
@@ -57,55 +56,6 @@ test("game mouse sends one unscaled delta only while its own pointer lock is con
   assert.equal(mouse.move(event), false);
   assert.deepEqual(modes, ["relative", "pointAndDrag"]);
   assert.deepEqual(states, ["pending", "locked", "paused", "desktop"]);
-});
-
-test("native capture forwards the first real delta, ignores browser motion, and releases for desktop", async () => {
-  let move;
-  let release;
-  let requests = 0;
-  const native = {
-    available: () => true,
-    capture: async () => { requests++; return true; },
-    listen(movement, released) { move = movement; release = released; },
-    release: () => release(),
-  };
-  const { mouse, movements, modes, states } = player(undefined, "follow", native);
-  assert.equal(mouse.arm(), true);
-  await mouse.enable();
-  assert.equal(mouse.nativeCaptured(), true);
-  assert.equal(mouse.waiting(), false);
-  assert.equal(mouse.move({ movementX: 1000, movementY: 33 }), true);
-  move(8, -3);
-  assert.deepEqual(movements, [[8, -3]]);
-  assert.equal(mouse.exit({ resume: true }), true);
-  assert.equal(mouse.nativeCaptured(), false);
-  assert.deepEqual(modes, ["relative", "follow"]);
-  assert.equal(mouse.canResume(), true);
-  assert.equal(mouse.move({ movementX: 10, movementY: 2 }), false);
-  await mouse.enable();
-  move(-2, 7);
-  assert.deepEqual(movements, [[8, -3], [-2, 7]]);
-  assert.equal(requests, 2);
-  assert.deepEqual(states, ["armed", "pending", "locked", "desktop", "pending", "locked"]);
-});
-
-test("a native capture that completes after pausing is immediately released", async () => {
-  let complete;
-  let release;
-  const native = {
-    available: () => true,
-    capture: () => new Promise((resolve) => { complete = resolve; }),
-    listen(_, released) { release = released; },
-    release: () => release(),
-  };
-  const { mouse, modes, states } = player(undefined, "follow", native);
-  const pending = mouse.enable();
-  mouse.pause();
-  complete(true);
-  await pending;
-  assert.equal(mouse.nativeCaptured(), false);
-  assert.deepEqual(modes, []);
-  assert.deepEqual(states, ["pending", "paused"]);
 });
 
 test("unsupported raw input falls back to normal pointer lock once", async () => {

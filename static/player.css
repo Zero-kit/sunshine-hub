@@ -227,4 +227,3 @@ body.hub-player {
 }
 #player-mouse-actions button:hover, #player-mouse-actions button:focus-visible { background: #3f3f46; }
 html.player-hide-cursor, html.player-hide-cursor body, html.player-hide-cursor .video-stream, html.player-hide-cursor #root { cursor: none !important; }
-html.player-native-cursor, html.player-native-cursor body, html.player-native-cursor .video-stream, html.player-native-cursor #root { cursor: none !important; }

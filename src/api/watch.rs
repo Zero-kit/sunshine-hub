@@ -98,12 +98,6 @@ pub(super) async fn route(
             "/watch/hub-game-mouse.js" => {
                 return Ok(asset(JS, include_str!("../../static/player-game-mouse.js")));
             }
-            "/watch/hub-native-mouse.js" => {
-                return Ok(asset(
-                    JS,
-                    include_str!("../../static/player-native-mouse.js"),
-                ));
-            }
             "/watch/hub-network.js" => {
                 return Ok(asset(JS, include_str!("../../static/player-network.js")));
             }

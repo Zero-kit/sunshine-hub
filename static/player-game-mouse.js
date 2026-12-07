@@ -1,6 +1,6 @@
 const LOCK_SETTLE_MS = 90;
 
-export function gameMouse({ document, surface, getMode, setMode, send, announce, native, now = () => performance.now() }) {
+export function gameMouse({ document, surface, getMode, setMode, send, announce, now = () => performance.now() }) {
   let desktopMode = null;
   let captured = false;
   let pending = null;
@@ -8,7 +8,6 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
   let resumeAfterExit = false;
   let armedForCapture = false;
   let acceptMovementAt = 0;
-  let nativeLocked = false;
 
   function restore() {
     setMode(desktopMode);
@@ -19,20 +18,6 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
     armedForCapture = false;
     announce("desktop");
   }
-
-  function lostCapture() {
-    captured = false;
-    if (restoring) restore();
-    else announce("paused");
-  }
-
-  native?.listen((x, y) => {
-    if (nativeLocked && captured && !restoring && (x || y)) send(x, y);
-  }, () => {
-    if (!nativeLocked) return;
-    nativeLocked = false;
-    lostCapture();
-  });
 
   document.addEventListener("pointerlockchange", () => {
     if (desktopMode === null) return;
@@ -48,8 +33,10 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
       acceptMovementAt = now() + LOCK_SETTLE_MS;
       setMode("relative");
       announce("locked");
-    } else if (captured && !nativeLocked && document.pointerLockElement !== surface) {
-      lostCapture();
+    } else if (captured && document.pointerLockElement !== surface) {
+      captured = false;
+      if (restoring) restore();
+      else announce("paused");
     }
   });
   document.addEventListener("pointerlockerror", () => {
@@ -68,7 +55,7 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
   }
 
   function arm() {
-    if (desktopMode !== null || (!native?.available() && typeof surface.requestPointerLock !== "function")) return false;
+    if (desktopMode !== null || typeof surface.requestPointerLock !== "function") return false;
     desktopMode = getMode();
     armedForCapture = desktopMode !== null;
     if (desktopMode !== null) announce("armed");
@@ -77,8 +64,7 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
 
   async function enable() {
     if (captured || pending) return;
-    const useNative = native?.available();
-    if (!useNative && typeof surface.requestPointerLock !== "function") {
+    if (typeof surface.requestPointerLock !== "function") {
       announce("unsupported");
       return;
     }
@@ -89,20 +75,6 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
     const attempt = { legacy: false };
     pending = attempt;
     announce("pending");
-    if (useNative) {
-      const locked = await native.capture();
-      pending = null;
-      if (locked) {
-        captured = nativeLocked = true;
-        if (restoring || attempt.paused) native.release();
-        else {
-          setMode("relative");
-          announce("locked");
-        }
-      } else if (restoring) restore();
-      else announce(attempt.paused ? "paused" : "error");
-      return;
-    }
     try {
       try {
         await request(attempt, { unadjustedMovement: true });
@@ -126,12 +98,12 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
   }
 
   function waiting() {
-    return desktopMode !== null && (!captured || restoring || (!nativeLocked && document.pointerLockElement !== surface));
+    return desktopMode !== null && (!captured || restoring || document.pointerLockElement !== surface);
   }
 
   function move(event) {
     if (desktopMode === null) return false;
-    if (!nativeLocked && !waiting() && now() >= acceptMovementAt &&
+    if (!waiting() && now() >= acceptMovementAt &&
         !(event.timeStamp < acceptMovementAt)) {
       // Relative movement is independent of the size of the displayed video.
       const { movementX: x, movementY: y } = event;
@@ -149,11 +121,8 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
       pending.paused = true;
       return true;
     }
-    if (!captured || (!nativeLocked && document.pointerLockElement !== surface)) return false;
-    if (nativeLocked) {
-      captured = false;
-      native.release();
-    } else document.exitPointerLock();
+    if (!captured || document.pointerLockElement !== surface) return false;
+    document.exitPointerLock();
     return true;
   }
 
@@ -162,10 +131,9 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
     if (desktopMode === null) return false;
     restoring = true;
     if (pending) return true;
-    if (nativeLocked || (captured && document.pointerLockElement === surface)) {
+    if (captured && document.pointerLockElement === surface) {
       resumeAfterExit = resume;
-      if (nativeLocked) native.release();
-      else document.exitPointerLock();
+      document.exitPointerLock();
     } else {
       restore();
     }
@@ -180,7 +148,6 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
   return {
     arm, enable, move, waiting, pause, exit, canResume,
     armedForCapture: () => armedForCapture,
-    nativeCaptured: () => nativeLocked,
   };
 }
 
