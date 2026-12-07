@@ -1,6 +1,6 @@
 services:
   hub:
-    image: ${HUB_IMAGE:-moonlight-hub:local}
+    image: ${HUB_IMAGE:-sunshine-hub:local}
     build: .
     network_mode: host
     user: "${HUB_UID:-10001}:${HUB_GID:-10001}"
@@ -14,4 +14,4 @@ services:
     init: true
     restart: unless-stopped
     cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
+    security_opt: ["no-new-privileges:true"]

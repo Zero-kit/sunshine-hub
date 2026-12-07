@@ -36,7 +36,7 @@ async fn main() -> std::process::ExitCode {
     match run().await {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Moonlight Hub：{error:#}");
+            eprintln!("Sunshine Hub：{error:#}");
             std::process::ExitCode::FAILURE
         }
     }
@@ -53,7 +53,7 @@ async fn run() -> Result<()> {
             Some("--config") => config = args.next().context("--config 需要文件路径")?.into(),
             Some("--healthcheck") => health = true,
             Some("-h" | "--help") => {
-                println!("Moonlight Hub\n用法: moonlight-hub [--config FILE] [--healthcheck]");
+                println!("Sunshine Hub\n用法: moonlight-hub [--config FILE] [--healthcheck]");
                 return Ok(());
             }
             _ => bail!("未知选项，请使用 --help 查看用法"),

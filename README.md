@@ -1,6 +1,8 @@
-# Moonlight Hub
+# Sunshine Hub
 
-Moonlight Hub 是一个自托管的 Sunshine 主机发现与配对面板。同一局域网可以直接使用，异地也可以通过已有的组网或子网路由访问。遇到 DHCP 换地址时，打开网页就能找到主机当前的连接地址。首次配对时，也可以直接在同一个网页批准 Moonlight 的 PIN 请求。
+Sunshine Hub 是一个自托管的 Sunshine 主机管理面板，支持自动发现、PIN 配对和网页串流。打开面板即可查看主机当前的连接地址、编辑 Sunshine 应用和串流设置，也可以通过串流网关在浏览器里控制桌面。异地访问可以使用已有的组网或子网路由。
+
+安装 Hub 后即可使用主机发现、配对和管理功能。使用浏览器串流时，还需按[网页串流](#网页串流原生运行)配置独立的网关。自动鼠标目前面向 Windows 被控主机，切换效果取决于游戏和浏览器。
 
 ## 项目功能
 
@@ -23,13 +25,13 @@ Moonlight Hub 是一个自托管的 Sunshine 主机发现与配对面板。同�
 
 在主机卡片查看在线状态、复制 Moonlight 连接地址、管理 Sunshine 或打开配对。启用网页串流网关后，卡片也会显示串流和分辨率入口。
 
-![Moonlight Hub 主机列表，显示在线状态、Moonlight 连接地址、网页串流和管理入口](docs/images/host-list.jpg)
+![Sunshine Hub 主机列表，显示在线状态、Moonlight 连接地址、网页串流和管理入口](docs/images/host-list.jpg)
 
 ### PIN 配对
 
 在 Hub 选中待配对的设备，输入 Moonlight 显示的四位 PIN。
 
-![Moonlight Hub 的 PIN 配对弹窗，显示待配对设备、设备名称和 PIN 输入框](docs/images/pin-pairing.jpg)
+![Sunshine Hub 的 PIN 配对弹窗，显示待配对设备、设备名称和 PIN 输入框](docs/images/pin-pairing.jpg)
 
 ## 工作方式
 
@@ -50,15 +52,15 @@ Moonlight Hub 是一个自托管的 Sunshine 主机发现与配对面板。同�
 
 ### 从镜像首次启动
 
-在 Sunshine 所在局域网的 Linux 主机或 NAS 上运行。镜像发布后，将第一行替换成实际的 GHCR 镜像地址。也可以先在项目目录运行 `docker build -t moonlight-hub:local .`，再把第一行设为 `IMAGE=moonlight-hub:local`。
+在 Sunshine 所在局域网的 Linux 主机或 NAS 上运行。镜像发布后，将第一行替换成实际的 GHCR 镜像地址。也可以先在项目目录运行 `docker build -t sunshine-hub:local .`，再把第一行设为 `IMAGE=sunshine-hub:local`。
 
 ```sh
-IMAGE=ghcr.io/owner/moonlight-plug:main
-docker run -d --name moonlight-hub --restart unless-stopped \
+IMAGE=ghcr.io/owner/sunshine-hub:main
+docker run -d --name sunshine-hub --restart unless-stopped \
   --network host -v moonlight-hub:/data "$IMAGE"
 ```
 
-1. 在可信局域网打开 `http://部署机IP:8080`。在首次设置页创建 Hub 账号。远程首次设置需要输入 `docker logs moonlight-hub` 显示的验证码，本机通过 `localhost` 打开时可直接创建。
+1. 在可信局域网打开 `http://部署机IP:8080`。在首次设置页创建 Hub 账号。远程首次设置需要输入 `docker logs sunshine-hub` 显示的验证码，本机通过 `localhost` 打开时可直接创建。
 2. 首次设置默认自动识别部署机的局域网。点「保存并发现主机」后，Hub 开始用 mDNS 和扫描发现 Sunshine。通过路由访问的其他网段可以手动补充。
 3. 在主机卡片复制地址并配置配对。网页提交 Sunshine 管理密码的访问方式见[配对设置](#在网页配置)。
 
@@ -92,7 +94,7 @@ docker compose logs -f hub
 
 推送到 `main` 后，[Docker 工作流](.github/workflows/docker.yml)会运行单测和容器兼容性检查，通过后把 `linux/amd64` 和 `linux/arm64` 镜像发布到 `ghcr.io/<账号或组织>/<仓库>`，标签为 `main` 和 `sha-<提交 SHA>`。推送 `v1.0.0` 这样的 Git 标签会发布对应版本。面向 `main` 的 Pull Request 会运行同一套检查。发布使用 Actions 提供的 `GITHUB_TOKEN`。
 
-镜像发布后，把 `.env` 里的 `HUB_IMAGE` 改为你的 GHCR 镜像，例如 `ghcr.io/owner/moonlight-plug:main`，然后运行：
+镜像发布后，把 `.env` 里的 `HUB_IMAGE` 改为你的 GHCR 镜像，例如 `ghcr.io/owner/sunshine-hub:main`，然后运行：
 
 ```sh
 docker compose pull
@@ -190,7 +192,7 @@ Sunshine 只启用了 Hub 网关这一个配对客户端时，关闭最后一个
 
 点画面上沿的「控制」可切换全屏、查看网络详情或展开「键鼠设置」。第一人称游戏首次选「游戏鼠标」，浏览器会记住这台主机的设置。下次打开串流，点一下画面即可接管鼠标。切换标签页会释放光标，回到串流后再点一下画面恢复。点「桌面鼠标」切回普通操作。游戏鼠标只发送相对位移，浏览器和游戏都可以保持窗口化。本机接入可在网关的用户角色设置里将视频编解码器设为 H.264、渲染方式设为 Canvas、传输设为 WebSocket。WebSocket 通过 Hub 的现有 HTTP/HTTPS 地址转发。
 
-Windows 主机连接并保存 Sunshine 管理账号后，从「管理 Sunshine → 串流设置」启用自动鼠标，再开一次 Desktop 串流。Sunshine 会临时启动系统自带的 PowerShell 读取光标可见性和限制范围。Hub 通过已有的 Sunshine 管理连接读取状态。游戏抓住鼠标时，播放器启用相对位移。打开背包或菜单时，播放器恢复桌面指针，鼠标可以滑出画面。返回第一人称后，播放器会尝试自动接管。浏览器要求手势时，点一下画面即可接管。自动鼠标可以从同一个入口关闭。
+在 Windows 被控主机上，连接并保存 Sunshine 管理账号后，从「管理 Sunshine → 串流设置」启用自动鼠标，再开一次 Desktop 串流。Sunshine 会临时启动系统自带的 PowerShell，读取光标可见性和限制范围。Hub 根据该状态尝试在游戏相对位移和桌面指针之间切换。游戏菜单释放远端光标时，窗口模式下可以把鼠标滑出串流画面。返回第一人称后，播放器会尝试自动接管。浏览器要求手势时，点一下画面即可接管。如果游戏的菜单和视角切换识别不准，可以关闭自动鼠标，在播放器里手动选择鼠标模式。
 
 在支持键盘锁的浏览器中，从串流「控制」进入全屏后，短按 Esc 会交给远端，长按 Esc 可以释放鼠标并退出全屏。窗口模式保留浏览器的 Esc 解锁行为。
 

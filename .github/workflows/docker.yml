@@ -73,7 +73,7 @@ jobs:
           start() {
             docker run --detach --name moonlight-first-run --network host \
               --env HUB_SETUP_BIND=127.0.0.1 --mount source=moonlight-first-run,target=/data \
-              moonlight-hub:local >/dev/null
+              sunshine-hub:local >/dev/null
             curl --fail --silent --show-error --retry 15 --retry-connrefused --retry-delay 1 \
               http://127.0.0.1:8080/healthz >/dev/null
           }
