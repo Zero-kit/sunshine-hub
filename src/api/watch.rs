@@ -44,12 +44,7 @@ pub(super) async fn route(
     path: &str,
     lease: Option<SessionLease>,
 ) -> ApiResult<Response> {
-    let gateway = app
-        .settings
-        .config
-        .web_stream
-        .as_ref()
-        .ok_or_else(missing)?;
+    let gateway = app.gateway.as_ref().ok_or_else(missing)?;
     if !web_stream::browser_origin_ok(
         request.headers(),
         header_value(request.headers(), "host").unwrap_or_default(),
@@ -78,10 +73,7 @@ pub(super) async fn route(
                 let app_id =
                     web_stream::query_value(query, "appId").and_then(|id| id.parse::<u32>().ok());
                 let page = if let (Some(host), Some(app_id)) = (host, app_id) {
-                    let target = Target {
-                        host: host.to_owned(),
-                        app: app_id,
-                    };
+                    let target = Target { host, app: app_id };
                     let launch = web_stream::query_value(query, "hubLaunch");
                     Some(
                         app.stream_pages
@@ -117,7 +109,7 @@ pub(super) async fn route(
                     .and_then(|value| value.parse::<u32>().ok())
                     .ok_or_else(missing)?;
                 let id = gateway.host_id(gateway_id).ok_or_else(missing)?;
-                let host = discovery.get(id).ok_or_else(missing)?;
+                let host = discovery.get(&id).ok_or_else(missing)?;
                 let platform = match app
                     .pairing
                     .management_call(&host, Method::GET, "/api/config", None)
@@ -127,14 +119,14 @@ pub(super) async fn route(
                     Err(_) => "unknown",
                 };
                 return Ok(ok(json!({"name": host.hostname, "platform": platform,
-                        "automatic_mouse": app.automatic_mouse.status(id)})));
+                        "automatic_mouse": app.automatic_mouse.status(&id)})));
             }
             "/watch/cursor-state" => {
                 let id = web_stream::query_value(request.uri().query(), "hostId")
                     .and_then(|id| id.parse().ok())
                     .and_then(|id| gateway.host_id(id))
                     .ok_or_else(missing)?;
-                let host = discovery.get(id).ok_or_else(missing)?;
+                let host = discovery.get(&id).ok_or_else(missing)?;
                 return Ok(ok(app.automatic_mouse.poll(&app.pairing, &host).await));
             }
             _ => {}
@@ -145,13 +137,13 @@ pub(super) async fn route(
             return Err(missing());
         }
         let host = discovery.get(id).ok_or_else(missing)?;
-        let mut resolution = web_stream::StreamResolution::from_query(request.uri().query())?;
-        if matches!(resolution, web_stream::StreamResolution::Detected) {
-            resolution = web_stream::StreamResolution::detected(
+        let mut options = web_stream::LaunchOptions::from_query(request.uri().query())?;
+        if matches!(options.resolution, web_stream::StreamResolution::Detected) {
+            options.resolution = web_stream::StreamResolution::detected(
                 web_stream::display_sample(&app.pairing, &host).await?,
             );
         }
-        return gateway.desktop(&host, resolution, &app.stream_pages).await;
+        return gateway.desktop(&host, options, &app.stream_pages).await;
     }
     gateway.proxy(request, lease).await
 }

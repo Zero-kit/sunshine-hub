@@ -32,12 +32,28 @@ pub(super) async fn route(
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到这台主机"))
     };
     let body = match (mutate, endpoint) {
+        (false, "web-stream/apps") => {
+            let gateway = app.gateway.as_ref().ok_or_else(missing)?;
+            gateway.apps(&find_host()?).await?
+        }
+        (true, "web-stream/pair") => {
+            let host = find_host()?;
+            tokio::spawn(async move {
+                let gateway = app
+                    .gateway
+                    .as_ref()
+                    .ok_or_else(|| ApiError::conflict("请先在 Hub 部署机启用网页串流网关"))?;
+                let _guard = app.management_lock.lock().await;
+                gateway.pair_host(&app.pairing, &host).await
+            })
+            .await
+            .map_err(ApiError::internal)??;
+            json!({"ok": true})
+        }
         (_, "automatic-mouse") => {
             let host = find_host()?;
             if !app
-                .settings
-                .config
-                .web_stream
+                .gateway
                 .as_ref()
                 .is_some_and(|gateway| gateway.available(&host.id))
             {
@@ -68,9 +84,7 @@ pub(super) async fn route(
         (false, "stream-display") => {
             let host = find_host()?;
             if !app
-                .settings
-                .config
-                .web_stream
+                .gateway
                 .as_ref()
                 .is_some_and(|gateway| gateway.available(&host.id))
             {

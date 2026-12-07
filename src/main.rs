@@ -68,7 +68,15 @@ async fn run() -> Result<()> {
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("无法监听 {address}"))?;
-    let app = api::App::router(settings, tls.is_some())?;
+    let (_gateway, gateway_config) = match web_stream::ManagedGateway::start(&settings) {
+        Ok(Some((gateway, config))) => (Some(gateway), Some(config)),
+        Ok(None) => (None, None),
+        Err(error) => {
+            eprintln!("无法启动内置网页串流网关：{error:#}");
+            (None, None)
+        }
+    };
+    let app = api::App::router(settings, tls.is_some(), gateway_config)?;
     eprintln!(
         "Hub 正在监听 {}://{address}",
         if tls.is_some() { "https" } else { "http" }

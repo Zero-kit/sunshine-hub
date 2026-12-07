@@ -2,7 +2,7 @@
 
 Sunshine Hub 是一个自托管的 Sunshine 主机管理面板，支持自动发现、PIN 配对和网页串流。打开面板即可查看主机当前的连接地址、编辑 Sunshine 应用和串流设置，也可以通过串流网关在浏览器里控制桌面。异地访问可以使用已有的组网或子网路由。
 
-安装 Hub 后即可使用主机发现、配对和管理功能。使用浏览器串流时，还需按[网页串流](#网页串流原生运行)配置独立的网关。自动鼠标目前面向 Windows 被控主机，切换效果取决于游戏和浏览器。
+Docker 镜像内置 Moonlight Web Stream，连接 Sunshine 管理账号后，可在主机卡片一键启用网页串流。从源码启动时，可以让 Hub 启动已安装的网关，或连接现有网关。自动鼠标目前面向 Windows 被控主机，切换效果取决于游戏和浏览器。
 
 ## 项目功能
 
@@ -11,7 +11,7 @@ Sunshine Hub 是一个自托管的 Sunshine 主机管理面板，支持自动发
 | 自动发现主机 | Hub 在 Sunshine 所在局域网监听 mDNS，并用指定网段扫描兜底。IP 变化后，Hub 按 Sunshine 的主机 ID 更新原记录并保留别名。 |
 | 手动添加主机 | 输入 IPv4 或 DNS 主机名，可选填自定义端口和显示名称。 |
 | 查看状态和连接地址 | 主机卡片显示空闲、会话占用或离线，并提供可直接填入 Moonlight 的连接地址。 |
-| 网页串流 | 启用网关后，从主机卡片点「网页串流」进入桌面。播放器内的「网络」可查看两段往返延迟和主机侧延迟波动，并在 WebSocket 串流时显示浏览器实际接收的视频码率和帧率。 |
+| 网页串流 | 从主机卡片点「启用网页串流 → 开始配对」，然后点「网页串流」打开 Desktop，或点「应用」选择其他 Sunshine 应用。播放器的「网络」提供延迟和 WebSocket 实际码率、帧率。 |
 | Hub 登录 | 首次设置时创建账号。登录后可在网页修改用户名和密码。 |
 | 在网页完成 PIN 审批 | 先在 Moonlight 发起配对，再回 Hub 选择待配对设备、输入四位 PIN。弹窗会自动刷新请求，并显示 Sunshine 返回的结果。 |
 | 管理 Sunshine | 连接管理账号后，从主机卡片打开「管理 Sunshine」，编辑应用列表、码率上限和 HEVC / AV1 设置。 |
@@ -19,7 +19,7 @@ Sunshine Hub 是一个自托管的 Sunshine 主机管理面板，支持自动发
 
 ## 界面预览
 
-截图取自当前版本，主机、地址和配对请求均为演示数据。
+截图中的主机、地址和配对请求均为演示数据。
 
 ### 主机列表
 
@@ -38,15 +38,16 @@ Sunshine Hub 是一个自托管的 Sunshine 主机管理面板，支持自动发
 - **Sunshine** 运行在提供桌面或游戏的电脑上。**Hub** 运行在能访问该电脑的局域网主机上，负责发现地址和向 Sunshine 提交 PIN。
 - **浏览器** 访问 Hub 网页。mDNS 发现发生在 Hub 所在的局域网，浏览器通过网页读取结果。
 - **Moonlight** 用卡片上的地址直连 Sunshine，发起配对、显示 PIN 并运行串流。
+- **Moonlight Web Stream** 是网页串流的客户端。它与 Sunshine 配对，处理音视频和远程输入，并把会话提供给 Hub 内的浏览器播放器。
 
-异地使用时，现有网络需要同时打通浏览器到 Hub 的访问，以及 Moonlight 到 Sunshine 串流端口的访问。配对接口检测验证的是 Hub 到 Sunshine 管理接口的连接，串流可达性以 Moonlight 实际连接为准。
+异地使用原生 Moonlight 时，客户端需要能访问 Sunshine。用网页串流时，浏览器访问 Hub，部署机连接 Sunshine。网络路径和 HTTP 或 HTTPS 由部署环境选择。
 
 ## 第一次使用
 
 1. 在 Sunshine 所在的局域网启动 Hub，并在浏览器打开面板。
 2. 等待主机出现，或点「新增主机」输入地址。在主机卡片点「初始化 Sunshine」或「连接 Sunshine」，按[网页配对设置](#在网页配置)验证并保存该主机的 Sunshine 管理凭据。
-3. 复制卡片上的连接地址，在 Moonlight 里手动添加主机。点开主机，等 Moonlight 显示四位 PIN。
-4. 回 Hub 点「PIN 配对」，选中刚才发起请求的设备，输入 PIN，再点「批准配对」。看到成功提示后，回到 Moonlight 开始串流。
+3. 用浏览器串流时，点「启用网页串流 → 开始配对」。成功后可从「网页串流」打开桌面或从「应用」启动其他应用。
+4. 用原生 Moonlight 时，在客户端添加卡片显示的连接地址并发起配对。回 Hub 点「提交 PIN」，选中刚才发起请求的设备并提交客户端显示的四位 PIN。
 
 ## Docker 部署
 
@@ -62,9 +63,9 @@ docker run -d --name sunshine-hub --restart unless-stopped \
 
 1. 在可信局域网打开 `http://部署机IP:8080`。在首次设置页输入用户名、密码并确认，即可创建 Hub 账号。
 2. 首次设置默认自动识别部署机的局域网。点「保存并发现主机」后，Hub 开始用 mDNS 和扫描发现 Sunshine。通过路由访问的其他网段可以手动补充。
-3. 在主机卡片复制地址，按[配对设置](#在网页配置)连接 Sunshine 管理账号。
+3. 在主机卡片按[配对设置](#在网页配置)连接 Sunshine 管理账号，随后即可启用网页串流。
 
-组网由你现有的网络负责。命名卷 `moonlight-hub` 保存首次设置、Hub 登录信息、主机记录和配对设置。从 Python 版升级到 Rust 版时，用同一个卷重建容器即可继续使用原配置、登录信息、主机别名和配对设置。使用 Compose 的部署继续挂载原来的 `data/` 目录。若 `8080` 已占用，可在首次启动时用 `-e HUB_SETUP_PORT=其他端口` 指定端口。
+组网由你现有的网络负责。命名卷 `moonlight-hub` 保存首次设置、Hub 登录信息、主机记录和配对设置。内置网关的配对记录也保存在卷里。从 Python 版升级到 Rust 版时，用同一个卷重建容器即可继续使用原配置。使用 Compose 的部署继续挂载原来的 `data/` 目录。若 `8080` 已占用，可在首次启动时用 `-e HUB_SETUP_PORT=其他端口` 指定端口。
 
 ### 使用 Compose 自定义部署
 
@@ -153,7 +154,7 @@ Hub 使用 Sunshine 支持待配对列表和 `pairing_id` 的 PIN API，对照�
 
 网页保存的管理凭据由 Hub 写入配置目录的 `pairing-settings.json`，权限为 `0600`。文件中包含可供 Hub 调用 Sunshine 的密码，请限制访问及备份权限。已保存密码不会回传给浏览器，测试连接也不会写入密码。
 
-「PIN 配对」弹窗可以先打开，待配对请求出现后会自动显示。PIN 只在当次请求中传递。
+卡片上的「提交 PIN」弹窗可以先打开，待配对请求出现后会自动显示。PIN 只在当次请求中传递。
 
 ## 管理 Sunshine
 
@@ -166,25 +167,30 @@ Hub 使用 Sunshine 支持待配对列表和 `pairing_id` 的 PIN API，对照�
 
 ## 网页串流（原生运行）
 
-网页串流使用独立的 [Moonlight Web Stream](https://github.com/MrCreativ3001/moonlight-web-stream/releases/tag/v3.0.2) 网关。网关与 Sunshine 配对，Hub 在同一个地址提供播放器。macOS 和 Linux 可以使用对应的原生发布包。
+Docker 镜像使用 [Moonlight Web Stream v3.0.2](https://github.com/MrCreativ3001/moonlight-web-stream/releases/tag/v3.0.2)，其 [GPL-3.0 许可证与对应源码](https://github.com/MrCreativ3001/moonlight-web-stream/tree/v3.0.2) 来自上游。网关由 Hub 启动，网页入口沿用 Hub 的访问地址和登录。
+
+原生运行时，从上游下载对应系统的发布包并解压，给 `web-server` 执行权限。以 `HUB_WEB_STREAM_BIN=/绝对路径/web-server` 启动 Hub，Hub 会启动网关，之后可从主机卡片一键配对。备份 Hub 数据目录时，一并保存 `web-stream-client/` 和 `web-stream-hosts.json`，即可保留网关的配对记录。
+
+### 已有独立网关
+
+已有 `web_stream` 配置时，Hub 继续使用指定的网关。也可手动连接位于同一台部署机的独立网关：
 
 1. 在同一台机器运行 Hub 和网关。将网关绑定到回环地址（例如 `127.0.0.1:8790`），设置 `web_server.url_path_prefix` 为 `/watch`。在解压目录执行 `./web-server --config-path /绝对路径/gateway.json config generate` 可以生成配置。编辑后用同一个 `--config-path` 启动。
-2. 打开网关的本机页面 `http://127.0.0.1:8790/watch/`，创建名为 `Hub-Web` 的用户，添加 Sunshine 并完成网关自己的配对。在网关打开 Desktop 时，播放地址里的 `hostId` 是网关用的数字主机 ID。
-3. 生成一个私有转发头名，例如运行 `printf 'X-Hub-Stream-%s\n' "$(openssl rand -hex 24)"`。把生成值同时用作网关的 `web_server.forwarded_header.username_header` 和 Hub 的 `web_stream.auth_header`。网关的 `auto_create_missing_user` 设为 `false`，并继续只监听回环地址。将以下配置加到 Hub 的配置文件，`hosts` 的键是 Hub 卡片「主机详情」中的 Sunshine 主机 ID，值是上一步取得的数字 ID。
+2. 打开网关的本机页面 `http://127.0.0.1:8790/watch/`，创建名为 `Hub-Web` 的用户，并允许该账号添加主机。
+3. 生成一个私有转发头名，例如运行 `printf 'X-Hub-Stream-%s\n' "$(openssl rand -hex 24)"`。把生成值同时用作网关的 `web_server.forwarded_header.username_header` 和 Hub 的 `web_stream.auth_header`。网关的 `auto_create_missing_user` 设为 `false`。若网关改过默认配对设备名（`roth`），把同一个名称写入 Hub 的 `web_stream.pair_device_name`。将以下配置加到 Hub 的配置文件。
 
 ```json
 {
   "web_stream": {
     "port": 8790,
-    "auth_header": "X-Hub-Stream-0123456789abcdef0123456789abcdef0123456789abcdef",
-    "hosts": {
-      "此处填入卡片中的Sunshine主机ID": 123456789
-    }
+    "auth_header": "X-Hub-Stream-0123456789abcdef0123456789abcdef0123456789abcdef"
   }
 }
 ```
 
-重启两个本机进程。从 Hub 主机卡片或 Sunshine 管理页点「网页串流」，播放器会在新标签页打开 Desktop。首次使用默认请求 1080p60。点旁边的分辨率按钮选档位或填写宽高，保存的选择会用于这台主机下次开始的串流。
+重启两个进程后，从 Hub 主机卡片点「启用网页串流 → 开始配对」。Hub 会按 Sunshine 主机 ID 匹配已有网关主机，并保存新配对的映射。原有 `web_stream.hosts` 配置也支持继续使用。
+
+从主机卡片或 Sunshine 管理页点「网页串流」，播放器会在新标签页打开 Desktop。首次使用默认请求 1080p60。点旁边的画质按钮可选择分辨率，自定义宽高，或在「更多选项」调整帧率、码率、HDR 和传输方式。Hub 会记住这台主机的选择。网关以前保存的地址失效时，可从「应用」的错误提示重新配对。
 
 Sunshine 只启用了 Hub 网关这一个配对客户端时，关闭最后一个正在观看的 Desktop 页面会在约 5 秒后结束会话。短时间内刷新或重新打开页面会保留会话。多个配对客户端的主机可以从「管理 Sunshine → 串流设置」手动结束会话。
 

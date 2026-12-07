@@ -5,7 +5,6 @@ use crate::{
         DEFAULT_PORT, Discovery, NetworkSettings, detected_networks, network, scan_interfaces,
         valid_id, valid_networks, valid_port,
     },
-    web_stream,
 };
 use axum::{extract::Request, response::Response};
 use hyper::{Method, StatusCode};
@@ -78,11 +77,12 @@ pub(super) async fn route(
                 .map(|host| {
                     let id = host.id.clone();
                     let mut record = app.pairing.host_record(host);
-                    web_stream::add_stream_flag(
-                        &mut record,
-                        app.settings.config.web_stream.as_ref(),
-                        &id,
-                    );
+                    if let Some(gateway) = &app.gateway {
+                        record["web_stream_configured"] = json!(true);
+                        if gateway.available(&id) {
+                            record["web_stream"] = json!(true);
+                        }
+                    }
                     if let Some((status, _)) = restarts.get(&id) {
                         record["restart_status"] = json!(status);
                     }
@@ -180,7 +180,11 @@ pub(super) async fn route(
                 app.pairing
                     .forget(id.clone(), app.settings.config.sunshine.get(&id).cloned())
                     .await?;
-                discovery.remove(&id).await.map_err(ApiError::internal)
+                discovery.remove(&id).await.map_err(ApiError::internal)?;
+                if let Some(gateway) = &app.gateway {
+                    gateway.forget(&id).await?;
+                }
+                Ok::<_, ApiError>(())
             })
             .await
             .map_err(ApiError::internal)??;

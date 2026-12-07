@@ -103,6 +103,7 @@ h2 { font-size: 1.15rem; }
 .watch-actions { display: inline-flex; }
 .watch-actions .action-watch { border-top-right-radius: 0; border-bottom-right-radius: 0; }
 .watch-actions .action-resolution { border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.action-watch-apps { margin-inline-start: 6px; }
 .action-resolution::after { content: ""; display: inline-block; width: 5px; height: 5px; margin: 0 0 2px 7px; border: solid currentColor; border-width: 0 1px 1px 0; transform: rotate(45deg); }
 .play-icon { border: solid transparent; border-width: 5px 0 5px 8px; border-left-color: currentColor; }
 .pairing-hint { color: var(--muted); font-size: .8375rem; line-height: 1.5; }
@@ -132,6 +133,9 @@ dialog::backdrop { background: #0008; }
 dialog form { display: grid; gap: 14px; }
 dialog fieldset { min-width: 0; padding: 0; margin: 0; border: 0; display: grid; gap: 14px; }
 dialog .resolution-custom { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.stream-quality summary { color: var(--muted); font-size: .875rem; cursor: pointer; }
+.stream-quality fieldset { margin-top: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
+dialog .option-check { display: flex; align-items: center; min-height: 42px; }
 .settings-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .danger { color: var(--error); }
 #settings-rebind[hidden], #settings-confirm[hidden] { display: none; }
@@ -140,6 +144,10 @@ dialog .resolution-custom { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .dismiss { min-height: 34px; width: 34px; padding: 0; font-size: 1.3rem; background: transparent; color: var(--muted); }
 .dismiss:hover { background: var(--panel-deep); }
 dialog p { color: var(--muted); font-size: .9rem; line-height: 1.5; }
+#watch-apps-list { display: grid; gap: 8px; list-style: none; margin: 14px 0 0; padding: 0; }
+#watch-apps-list:empty { display: none; }
+#watch-apps-repair { margin-top: 10px; }
+#watch-apps-list a { display: flex; align-items: center; justify-content: flex-start; min-height: 38px; padding: 8px 12px; border: 1px solid var(--input-line); border-radius: 8px; text-decoration: none; overflow-wrap: anywhere; }
 dialog label { display: grid; gap: 6px; font-size: .875rem; }
 dialog input, dialog select, .login-card input { width: 100%; background: var(--panel-deep); color: inherit; border: 1px solid var(--input-line); padding: 9px 11px; border-radius: 8px; min-height: 42px; }
 dialog input[type="checkbox"] { width: auto; min-height: 0; margin: 0 4px 0 0; accent-color: var(--accent); }

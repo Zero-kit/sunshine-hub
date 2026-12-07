@@ -63,10 +63,12 @@
       <div class="card-actions">
         <div class="watch-actions" hidden>
           <a class="primary action-watch" target="_blank" rel="noopener"><span aria-hidden="true" class="play-icon"></span>网页串流</a>
-          <button class="secondary action-resolution" type="button" title="选择串流分辨率">1080p</button>
+          <button class="secondary action-resolution" type="button" title="串流画质">1080p</button>
+          <button class="secondary action-watch-apps" type="button">应用</button>
         </div>
+        <button class="secondary action-enable-watch" type="button" hidden>启用网页串流</button>
         <button class="secondary action-settings" type="button">管理 Sunshine</button>
-        <button class="secondary action-pair" type="button" hidden>PIN 配对</button>
+        <button class="secondary action-pair" type="button" hidden>提交 PIN</button>
       </div>
       <p class="pairing-hint" hidden></p>
       <details class="host-details">
@@ -147,7 +149,7 @@
 
   <dialog id="resolution-dialog" aria-labelledby="resolution-title">
     <form id="resolution-form" method="dialog">
-      <div class="dialog-heading"><h2 id="resolution-title">网页串流分辨率</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-heading"><h2 id="resolution-title">网页串流画质</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
       <p id="resolution-host"></p>
       <label>分辨率
         <select id="resolution-choice">
@@ -162,7 +164,31 @@
         <label>宽度（像素）<input id="resolution-width" type="number" min="320" max="8192" step="2" required></label>
         <label>高度（像素）<input id="resolution-height" type="number" min="320" max="8192" step="2" required></label>
       </fieldset>
-      <button class="primary submit" type="submit">保存分辨率</button>
+      <details class="stream-quality">
+        <summary>更多选项</summary>
+        <fieldset>
+          <label>帧率
+            <select name="fps">
+              <option value="30">30 fps</option>
+              <option value="60" selected>60 fps</option>
+              <option value="90">90 fps</option>
+              <option value="120">120 fps</option>
+              <option value="144">144 fps</option>
+              <option value="240">240 fps</option>
+            </select>
+          </label>
+          <label>码率（Mbps）<input name="bitrate" type="number" min="1" max="1000" placeholder="默认"></label>
+          <label>传输方式
+            <select name="transport">
+              <option value="">自动</option>
+              <option value="webrtc">WebRTC</option>
+              <option value="websocket">WebSocket</option>
+            </select>
+          </label>
+          <label class="option-check"><input name="hdr" type="checkbox"> 请求 HDR</label>
+        </fieldset>
+      </details>
+      <button class="primary submit" type="submit">保存画质</button>
     </form>
   </dialog>
 
@@ -202,7 +228,8 @@
       </div>
       <div id="manage-watch" class="watch-actions" hidden>
         <a class="primary action-watch" target="_blank" rel="noopener"><span aria-hidden="true" class="play-icon"></span>网页串流</a>
-        <button class="secondary action-resolution" type="button" title="选择串流分辨率">1080p</button>
+        <button class="secondary action-resolution" type="button" title="串流画质">1080p</button>
+        <button class="secondary action-watch-apps" type="button">应用</button>
       </div>
       <button class="dismiss" type="button" aria-label="关闭">×</button>
     </div>
@@ -279,6 +306,21 @@
       <p id="manage-remove-feedback" class="form-message" role="status"></p>
       <button id="manage-remove-host" class="ghost danger" type="button">删除主机</button>
     </footer>
+  </dialog>
+  <dialog id="watch-apps-dialog" aria-labelledby="watch-apps-title">
+    <div class="dialog-heading"><h2 id="watch-apps-title">选择串流应用</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+    <p id="watch-apps-message" class="form-message" role="status"></p>
+    <ul id="watch-apps-list"></ul>
+    <button id="watch-apps-repair" class="secondary" type="button" hidden>重新配对网页串流</button>
+  </dialog>
+  <dialog id="enable-watch-dialog" aria-labelledby="enable-watch-title">
+    <form id="enable-watch-form">
+      <div class="dialog-heading"><h2 id="enable-watch-title">启用网页串流</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <p id="enable-watch-guide"></p>
+      <p class="form-message" role="status"></p>
+      <button class="primary submit" type="submit">开始配对</button>
+      <a id="enable-watch-help" href="https://github.com/Zero-kit/sunshine-hub#网页串流原生运行" target="_blank" rel="noopener" hidden>查看网关部署说明</a>
+    </form>
   </dialog>
   <dialog id="pair-dialog" aria-labelledby="pair-title">
     <form id="pair-form">

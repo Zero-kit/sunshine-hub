@@ -22,16 +22,27 @@ const resolutionChoice = byId("resolution-choice");
 const resolutionCustom = byId("resolution-custom");
 const resolutionWidth = byId("resolution-width");
 const resolutionHeight = byId("resolution-height");
+const enableWatchDialog = byId("enable-watch-dialog");
+const enableWatchForm = byId("enable-watch-form");
+const enableWatchSubmit = enableWatchForm.querySelector(".submit");
+const watchAppsDialog = byId("watch-apps-dialog");
+const watchAppsList = byId("watch-apps-list");
+const watchAppsMessage = byId("watch-apps-message");
+const watchAppsRepair = byId("watch-apps-repair");
 const scanButton = byId("scan");
 const logout = byId("logout");
 const time = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
 const sources = { mdns: "mDNS", scan: "网段扫描", manual: "手动添加" };
 let resolutionHostId = null;
+let enableWatchHost = null;
+let watchPairing = false;
+let watchAppsRequest;
 let accountLookup = null;
 let renaming = null;
 let hostRequest = 0;
 let refreshTimer = null;
 const streamChoices = new Map();
+const streamQualities = new Map();
 const dropdowns = mountDropdowns();
 
 function empty(title, description) {
@@ -58,7 +69,19 @@ function streamChoice(id) {
 }
 
 function streamLink(id, choice) {
-  return desktopPath(id) + "?resolution=" + encodeURIComponent(choice);
+  const query = new URLSearchParams({ resolution: choice });
+  const quality = streamQuality(id);
+  if (quality.fps) query.set("fps", quality.fps);
+  if (quality.bitrate) query.set("bitrate", quality.bitrate * 1000);
+  if (quality.transport) query.set("transport", quality.transport);
+  if (quality.hdr) query.set("hdr", "true");
+  return desktopPath(id) + "?" + query;
+}
+
+function streamQuality(id) {
+  if (streamQualities.has(id)) return streamQualities.get(id);
+  try { return JSON.parse(localStorage.getItem("hub.stream.quality." + id)) || {}; }
+  catch { return {}; }
 }
 
 function paintStreamChoice(group, id, choice) {
@@ -66,7 +89,7 @@ function paintStreamChoice(group, id, choice) {
   const button = group.querySelector(".action-resolution");
   const label = choice === "4k" ? "4K" : choice.replace("x", " × ");
   button.textContent = label;
-  button.setAttribute("aria-label", "选择串流分辨率，当前 " + label);
+  button.setAttribute("aria-label", "串流画质，当前 " + label);
 }
 
 function paintResolutionDialog() {
@@ -84,6 +107,15 @@ function openResolution(host) {
   resolutionWidth.value = width;
   resolutionHeight.value = height;
   resolutionWidth.setCustomValidity("");
+  const quality = streamQuality(host.id);
+  const fields = resolutionForm.elements;
+  fields.fps.value = quality.fps || "60";
+  fields.bitrate.value = quality.bitrate || "";
+  fields.transport.value = quality.transport || "";
+  fields.hdr.checked = !!quality.hdr;
+  dropdowns.get(fields.fps)?.();
+  dropdowns.get(fields.transport)?.();
+  resolutionForm.querySelector(".stream-quality").open = false;
   byId("resolution-host").textContent = host.name;
   paintResolutionDialog();
   resolutionDialog.showModal();
@@ -109,7 +141,18 @@ resolutionForm.addEventListener("submit", (event) => {
     selected = width + "x" + height;
   }
   streamChoices.set(id, selected);
-  try { localStorage.setItem("hub.stream.resolution." + id, selected); } catch {}
+  const fields = resolutionForm.elements;
+  const quality = {
+    fps: fields.fps.value,
+    bitrate: fields.bitrate.value,
+    transport: fields.transport.value,
+    hdr: fields.hdr.checked,
+  };
+  streamQualities.set(id, quality);
+  try {
+    localStorage.setItem("hub.stream.resolution." + id, selected);
+    localStorage.setItem("hub.stream.quality." + id, JSON.stringify(quality));
+  } catch {}
   for (const group of document.querySelectorAll(".watch-actions[data-stream-host]")) {
     if (group.dataset.streamHost === id) paintStreamChoice(group, id, selected);
   }
@@ -135,13 +178,95 @@ function showFeedback(message) {
 function paintWatch(group, host) {
   group.dataset.streamHost = host.id;
   paintStreamChoice(group, host.id, streamChoice(host.id));
+  group.querySelector(".action-watch-apps").onclick = () => openWatchApps(host);
 }
+
+async function openWatchApps(host) {
+  watchAppsRequest?.abort();
+  const request = new AbortController();
+  watchAppsRequest = request;
+  watchAppsMessage.textContent = "正在读取应用…";
+  watchAppsList.replaceChildren();
+  watchAppsRepair.hidden = true;
+  watchAppsRepair.onclick = () => {
+    watchAppsDialog.close();
+    openEnableWatch(host);
+  };
+  if (!watchAppsDialog.open) watchAppsDialog.showModal();
+  try {
+    const path = "/api/hosts/" + encodeURIComponent(host.id) + "/web-stream/apps";
+    const { apps } = await api(path, undefined, request.signal);
+    if (request.signal.aborted) return;
+    for (const app of apps) {
+      const row = document.createElement("li");
+      const link = document.createElement("a");
+      link.className = "secondary";
+      link.href = streamLink(host.id, streamChoice(host.id)) + "&app=" + encodeURIComponent(app.app_id);
+      link.target = "_blank";
+      link.rel = "noopener";
+      link.textContent = app.title;
+      row.append(link);
+      watchAppsList.append(row);
+    }
+    watchAppsMessage.textContent = apps.length ? "" : "Sunshine 暂无可串流的应用。";
+  } catch (error) {
+    if (!request.signal.aborted) {
+      watchAppsMessage.textContent = error.message;
+      watchAppsRepair.hidden = error.code !== "gateway_host_unavailable";
+    }
+  }
+}
+
+watchAppsDialog.addEventListener("close", () => {
+  if (!watchAppsDialog.open) watchAppsRequest?.abort();
+});
+
+function openEnableWatch(host) {
+  enableWatchHost = host;
+  byId("enable-watch-guide").textContent = host.web_stream_configured
+    ? "Hub 会为「" + host.name + "」发起配对并自动提交 PIN。"
+    : "此 Hub 尚未配置网页串流网关。部署完成后，在这里为「" + host.name + "」开始配对。";
+  byId("enable-watch-help").hidden = !!host.web_stream_configured;
+  enableWatchSubmit.hidden = !host.web_stream_configured;
+  enableWatchSubmit.disabled = false;
+  updateMessage(enableWatchForm, "");
+  enableWatchDialog.showModal();
+}
+
+enableWatchForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  if (watchPairing || !enableWatchHost?.web_stream_configured) return;
+  const host = enableWatchHost;
+  watchPairing = true;
+  enableWatchSubmit.disabled = true;
+  enableWatchDialog.querySelector(".dismiss").disabled = true;
+  updateMessage(enableWatchForm, "正在与 Sunshine 配对…");
+  try {
+    await api("/api/hosts/" + encodeURIComponent(host.id) + "/web-stream/pair", {});
+    enableWatchDialog.close();
+    showFeedback("「" + host.name + "」已启用网页串流。");
+    scheduleHosts(0, true);
+  } catch (error) {
+    updateMessage(enableWatchForm, error.message, "error");
+  } finally {
+    watchPairing = false;
+    enableWatchSubmit.disabled = false;
+    enableWatchDialog.querySelector(".dismiss").disabled = false;
+  }
+});
+enableWatchDialog.addEventListener("cancel", (event) => {
+  if (watchPairing) event.preventDefault();
+});
 
 async function removeSavedHost(host) {
   await api("/api/hosts/" + encodeURIComponent(host.id) + "/remove", {});
   streamChoices.delete(host.id);
+  streamQualities.delete(host.id);
   sunshine.forgetHost(host.id);
-  try { localStorage.removeItem("hub.stream.resolution." + host.id); } catch {}
+  try {
+    localStorage.removeItem("hub.stream.resolution." + host.id);
+    localStorage.removeItem("hub.stream.quality." + host.id);
+  } catch {}
   showFeedback("已删除「" + host.name + "」。");
   scheduleHosts(0, true);
 }
@@ -211,6 +336,9 @@ function makeCard(host, expanded) {
     watch.querySelector(".action-resolution").addEventListener("click", () => openResolution(host));
     watch.hidden = false;
   }
+  const enableWatch = card.querySelector(".action-enable-watch");
+  enableWatch.hidden = !host.online || !host.pairing_configured || !!host.web_stream;
+  enableWatch.addEventListener("click", () => openEnableWatch(host));
   settings.textContent = host.pairing_configured ? "管理 Sunshine"
     : host.setup_status === "required" ? "初始化 Sunshine" : "连接 Sunshine";
   settings.disabled = !host.online;
@@ -314,7 +442,7 @@ byId("add").addEventListener("click", () => {
   addDialog.showModal();
 });
 
-for (const dialog of [addDialog, resolutionDialog, hubAccountDialog, renameDialog]) {
+for (const dialog of [addDialog, resolutionDialog, hubAccountDialog, renameDialog, enableWatchDialog, watchAppsDialog]) {
   dialog.querySelector(".dismiss").addEventListener("click", () => dialog.close());
 }
 

@@ -121,6 +121,8 @@ impl Settings {
             settings.hosts_file(),
             settings.pairing_file(),
             settings.automatic_mouse_file(),
+            settings.web_stream_file(),
+            settings.gateway_state_file(),
             settings.access_file(),
         ];
         let mut unique = std::collections::HashSet::new();
@@ -143,6 +145,14 @@ impl Settings {
 
     pub fn automatic_mouse_file(&self) -> PathBuf {
         sibling(&self.path, "automatic-mouse.json")
+    }
+
+    pub fn web_stream_file(&self) -> PathBuf {
+        sibling(&self.path, "web-stream-hosts.json")
+    }
+
+    pub fn gateway_state_file(&self) -> PathBuf {
+        sibling(&self.path, "web-stream-client").join("data.json")
     }
 
     pub fn access_file(&self) -> PathBuf {

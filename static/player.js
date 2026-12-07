@@ -31,7 +31,7 @@ const os = navigator.userAgentData?.platform || navigator.platform || "";
 const localPlatform = /mac/i.test(os) ? "macos" : /win/i.test(os) ? "windows" : /linux/i.test(os) ? "linux" : "unknown";
 let hostPlatform = "unknown";
 let streamReady = false;
-let viewedDesktop = false;
+let viewedStream = false;
 let lastPointer = null;
 let previousApp = null;
 const debugLines = [];
@@ -450,7 +450,7 @@ controls.addEventListener("focusin", releaseInput);
 // diagnostics only on request, while reflecting its connection events here.
 function paint(state, message, help) {
   streamReady = state === "ready";
-  if (streamReady) viewedDesktop = true;
+  if (streamReady) viewedStream = true;
   document.body.dataset.playerState = state;
   element("player-wait").hidden = streamReady;
   element("player-status").textContent = { ready: "已连接", loading: "正在连接", error: "连接中断" }[state];
@@ -477,7 +477,7 @@ function paint(state, message, help) {
 }
 function failure() {
   clearTimeout(connectionDeadline);
-  paint("error", "暂时连不上桌面", "确认主机在线后重试。");
+  paint("error", "暂时无法连接", "确认主机在线后重试。");
 }
 function activeVideo() {
   const frame = window.app?.getStreamRect();
@@ -560,7 +560,7 @@ if (/^[0-9a-f]{32}$/.test(streamPage || "")) {
   const keepPage = setInterval(() => reportPage("touch", {}), 30_000);
   window.addEventListener("pagehide", () => {
     clearInterval(keepPage);
-    reportPage("leave", { connected: viewedDesktop }, true);
+    reportPage("leave", { connected: viewedStream }, true);
   }, { once: true });
   window.addEventListener("pageshow", (event) => {
     if (event.persisted) location.reload();

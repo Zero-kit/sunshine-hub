@@ -57,6 +57,8 @@ jobs:
           docker compose up --build --wait --wait-timeout 90
           curl --fail --silent --show-error http://127.0.0.1:18080/healthz
           curl --fail --silent --show-error --user hub-fixture:fixture-only http://127.0.0.1:18080/ --output /dev/null
+          curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 1 \
+            --user hub-fixture:fixture-only http://127.0.0.1:18080/watch/api/role | jq -e '. != null'
           curl --fail --silent --show-error http://127.0.0.1:18080/hub-logo.png --output "$RUNNER_TEMP/hub-logo.png"
           cmp static/hub-logo.png "$RUNNER_TEMP/hub-logo.png"
           curl --fail --silent --show-error --user hub-fixture:fixture-only --header 'X-Hub-Request: 1' \

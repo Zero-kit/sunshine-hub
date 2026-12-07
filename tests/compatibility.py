@@ -24,6 +24,9 @@ from urllib.parse import parse_qs, urlsplit
 STATIC = Path(__file__).resolve().parents[1] / "static"
 HOST_ID = "fixture-id"
 PAIR_ID = "0123456789abcdef0123456789abcdef"
+GATEWAY_PAIR_ID = "1123456789abcdef0123456789abcdef"
+WEB_PAIR = f"/api/hosts/{HOST_ID}/web-stream/pair"
+WEB_APPS = f"/api/hosts/{HOST_ID}/web-stream/apps"
 PAIR_PATH = f"/api/hosts/{HOST_ID}/pairings"
 SETTINGS = f"/api/hosts/{HOST_ID}/pairing-settings"
 AUTH = "Basic " + base64.b64encode(b"sunshine:fixture-password").decode()
@@ -78,8 +81,11 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond({"named_certs": self.server.clients})
         if self.path != "/api/pin":
             return self.respond({}, 404)
-        self.respond({"pairings": [{"id": PAIR_ID, "name": "Moonlight fixture", "address": "10.0.0.2"},
-                                   {"id": "invalid"}]})
+        rows = [{"id": PAIR_ID, "name": "Moonlight fixture", "address": "10.0.0.2"},
+                {"id": "invalid"}]
+        if getattr(self.server, "gateway_request", False):
+            rows.append({"id": GATEWAY_PAIR_ID, "name": "roth"})
+        self.respond({"pairings": rows})
 
     def do_POST(self):
         self.server.requests.append((self.command, self.path, self.headers.get("Authorization")))
@@ -115,6 +121,11 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond({"status": True})
         if self.path != "/api/pin":
             return self.respond({}, 404)
+        if body.get("pairing_id") == GATEWAY_PAIR_ID:
+            approved = body.get("pin") == "0007" and self.server.gateway_request
+            if approved:
+                self.server.gateway_approved.set()
+            return self.respond({"status": approved})
         self.respond({"status": body == {"pairing_id": PAIR_ID, "pin": "0042", "name": "Living room"}})
 
     def do_DELETE(self):
@@ -133,12 +144,20 @@ class Fixture(BaseHTTPRequestHandler):
 class GatewayFixture(Fixture):
     protocol_version = "HTTP/1.1"
 
+    def detail(self):
+        return {"host_id": 1, "unique_id": HOST_ID,
+                "paired": "Paired" if self.server.sunshine.gateway_approved.is_set() else "NotPaired"}
+
     def do_GET(self):
         route = urlsplit(self.path).path
+        if route == "/watch/api/hosts":
+            hosts = [{"host_id": 1}] if self.server.added else []
+            return self.respond(json.dumps({"hosts": hosts}).encode() + b"\n")
         if route == "/watch/api/host":
-            return self.respond({"host": {"unique_id": HOST_ID, "paired": "Paired"}})
+            return self.respond({"host": self.detail()})
         if route == "/watch/api/apps":
-            return self.respond({"apps": [{"title": "Desktop", "app_id": 123}]})
+            return self.respond({"apps": [{"title": "Desktop", "app_id": 123},
+                                          {"title": "Fixture Game", "app_id": 456}]})
         if route == "/watch/api/host/stream/web_socket":
             key = self.headers["Sec-WebSocket-Key"]
             accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
@@ -151,6 +170,30 @@ class GatewayFixture(Fixture):
             return
         self.respond({}, 404)
 
+    def do_POST(self):
+        assert self.headers["X-Hub-Stream-" + "a" * 48] == "Hub-Web"
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/watch/api/host":
+            assert body == {"address": "127.0.0.1", "http_port": 47989}
+            assert not self.server.added
+            self.server.added = True
+            return self.respond({"host": self.detail()})
+        if self.path == "/watch/api/pair":
+            assert body == {"host_id": 1}
+            self.server.sunshine.gateway_request = True
+            self.send_response(200)
+            self.send_header("Content-Type", "application/x-ndjson")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(b'{"Pin":')
+            self.wfile.flush()
+            self.wfile.write(b'"0007"}\n')
+            self.wfile.flush()
+            assert self.server.sunshine.gateway_approved.wait(8), "Hub did not approve the gateway PIN"
+            self.wfile.write(json.dumps({"Paired": self.detail()}).encode() + b"\n")
+            self.close_connection = True
+            return
+        self.respond({}, 404)
 
 class SunshineTLS(ThreadingHTTPServer):
     def __init__(self, address, handler):
@@ -512,11 +555,12 @@ def verify_sunshine_setup(binary, directory):
     with background(ThreadingHTTPServer(("127.0.0.1", 47989), Fixture)) as discovery:
         with (background(SunshineTLS(("127.0.0.1", 47990), Fixture)) as sunshine,
               background(ThreadingHTTPServer(("127.0.0.1", 0), GatewayFixture)) as gateway):
+            gateway.added, gateway.sunshine = False, sunshine
+            sunshine.gateway_approved = threading.Event()
             config.write_text(json.dumps({"bind": "127.0.0.1", "port": port,
                                           "networks": ["127.0.0.1/32"], "scan": False, "mdns": False,
                                           "web_stream": {"port": gateway.server_port,
-                                                         "auth_header": "X-Hub-Stream-" + "a" * 48,
-                                                         "hosts": {HOST_ID: 1}}}))
+                                                         "auth_header": "X-Hub-Stream-" + "a" * 48}}))
             sunshine.context, sunshine.initialized = tls, False
             with hub([binary], env, port):
                 remote = {"Host": f"hub.local:{port}", "Origin": f"http://hub.local:{port}"}
@@ -543,6 +587,24 @@ def verify_sunshine_setup(binary, directory):
                 assert request(port, path, auth, body=login)[0] == 409
                 assert [row for row in sunshine.requests if row[0] == "POST"] == [
                     ("POST", "/api/password", None)]
+                assert request(port, WEB_PAIR, body={})[0] == 401
+                assert request(port, WEB_PAIR, auth, body={}, headers={**remote, "Origin": "http://other.invalid"})[0] == 403
+                assert request(port, WEB_APPS, auth)[0] == 409
+                host = request(port, "/api/hosts", auth)[1]["hosts"][0]
+                assert host["web_stream_configured"] and not host.get("web_stream")
+                assert request(port, WEB_PAIR, auth, body={}, headers=remote) == (200, {"ok": True})
+                assert request(port, WEB_APPS, auth) == (200, {"apps": [
+                    {"title": "Desktop", "app_id": 123}, {"title": "Fixture Game", "app_id": 456}]})
+                assert json.loads((directory / "web-stream-hosts.json").read_text()) == {HOST_ID: 1}
+                assert request(port, WEB_PAIR, auth, body={}) == (200, {"ok": True})
+                host = request(port, "/api/hosts", auth)[1]["hosts"][0]
+                assert host["web_stream"]
+                launch = f"/watch/desktop/{HOST_ID}?app=456&fps=120&bitrate=25000&hdr=true&transport=websocket"
+                status, headers, _ = request(port, launch, auth, raw_response=True)
+                params = parse_qs(urlsplit(headers["Location"]).query)
+                assert status == 303 and params["appId"] == ["456"] and "hubLaunch" not in params
+                assert (params["fps"], params["bitrate"], params["hdr"], params["dataTransport"]) == (
+                    ["120"], ["25000"], ["true"], ["websocket"])
                 verify_automatic_mouse(port, auth, sunshine, directory)
                 verify_management(port, auth, sunshine, discovery)
                 verify_page_close(port, auth, sunshine, discovery)
@@ -558,6 +620,8 @@ def verify_sunshine_setup(binary, directory):
                 assert status == 200 and detected["auto_networks"] and detected["configured_networks"] == []
                 assert "127.0.0.1/32" not in detected["networks"]
                 assert request(port, "/api/hosts", auth)[1]["hosts"][0]["id"] == HOST_ID
+            with hub([binary], env, port):
+                assert request(port, "/api/hosts", auth)[1]["hosts"][0]["web_stream"]
     print("Sunshine first-run setup and management checks passed.")
 
 

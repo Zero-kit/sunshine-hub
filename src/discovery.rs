@@ -73,7 +73,7 @@ pub struct PublicHost {
     alias: String,
     lan_address: String,
     connect_address: String,
-    http_port: u16,
+    pub http_port: u16,
     pub web_ui_port: u16,
     gamestream_https_port: u16,
     state: String,

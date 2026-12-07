@@ -9,6 +9,7 @@ use crate::{
     discovery::Discovery,
     pairing::Pairing,
     stream_pages::StreamPages,
+    web_stream,
 };
 use axum::{
     Router,
@@ -97,6 +98,7 @@ impl IntoResponse for ApiError {
 
 pub struct App {
     settings: Settings,
+    gateway: Option<web_stream::Gateway>,
     discovery: Mutex<Option<Arc<Discovery>>>,
     pairing: Arc<Pairing>,
     management_lock: Mutex<()>,
@@ -108,8 +110,19 @@ pub struct App {
 }
 
 impl App {
-    pub fn router(settings: Settings, tls: bool) -> anyhow::Result<Router> {
+    pub fn router(
+        settings: Settings,
+        tls: bool,
+        managed_gateway: Option<web_stream::WebStreamConfig>,
+    ) -> anyhow::Result<Router> {
         let access = settings.authorization()?;
+        let gateway = settings
+            .config
+            .web_stream
+            .clone()
+            .or(managed_gateway)
+            .map(|config| web_stream::Gateway::load(config, settings.web_stream_file()))
+            .transpose()?;
         let pairing = Arc::new(Pairing::load(&settings.config, settings.pairing_file())?);
         let automatic_mouse = AutomaticMouse::load(settings.automatic_mouse_file())?;
         let discovery = if settings.first_run {
@@ -121,6 +134,7 @@ impl App {
         };
         let app = Arc::new(Self {
             settings,
+            gateway,
             discovery: Mutex::new(discovery),
             pairing,
             management_lock: Mutex::new(()),

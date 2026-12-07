@@ -20,6 +20,11 @@ use std::{
 };
 use tokio::{io::copy_bidirectional, net::TcpStream, time::timeout};
 
+mod managed;
+mod provision;
+pub use managed::ManagedGateway;
+pub use provision::Gateway;
+
 const IO_TIMEOUT: Duration = Duration::from_secs(15);
 const IDENTITY: &str = "Hub-Web";
 const WATCH: &str = "/watch";
@@ -98,6 +103,73 @@ pub enum StreamResolution {
     Detected,
 }
 
+pub struct LaunchOptions {
+    pub resolution: StreamResolution,
+    app: Option<u32>,
+    fps: u16,
+    bitrate: Option<u32>,
+    hdr: bool,
+    transport: Option<&'static str>,
+}
+
+impl LaunchOptions {
+    pub fn from_query(query: Option<&str>) -> ApiResult<Self> {
+        let app = query_value(query, "app")
+            .map(|id| id.parse().map_err(|_| ApiError::bad("串流应用 ID 无效")))
+            .transpose()?;
+        let fps = query_value(query, "fps")
+            .map(|value| {
+                value
+                    .parse()
+                    .ok()
+                    .filter(|fps| (1..=240).contains(fps))
+                    .ok_or_else(|| ApiError::bad("串流帧率无效"))
+            })
+            .transpose()?
+            .unwrap_or(60);
+        let bitrate = query_value(query, "bitrate")
+            .map(|value| {
+                value
+                    .parse()
+                    .ok()
+                    .filter(|rate| (1..=1_000_000).contains(rate))
+                    .ok_or_else(|| ApiError::bad("串流码率无效"))
+            })
+            .transpose()?;
+        let transport = match query_value(query, "transport") {
+            None => None,
+            Some("auto") => Some("auto"),
+            Some("webrtc") => Some("webrtc"),
+            Some("websocket") => Some("websocket"),
+            Some(_) => return Err(ApiError::bad("串流传输方式无效")),
+        };
+        Ok(Self {
+            resolution: StreamResolution::from_query(query)?,
+            app,
+            fps,
+            bitrate,
+            hdr: query_value(query, "hdr") == Some("true"),
+            transport,
+        })
+    }
+
+    fn player_query(&self) -> String {
+        let mut query = format!(
+            "{}&fps={}&hdr={}",
+            self.resolution.player_query(),
+            self.fps,
+            self.hdr
+        );
+        if let Some(bitrate) = self.bitrate {
+            query.push_str(&format!("&bitrate={bitrate}"));
+        }
+        if let Some(transport) = self.transport {
+            query.push_str(&format!("&dataTransport={transport}"));
+        }
+        query
+    }
+}
+
 impl StreamResolution {
     pub fn from_query(query: Option<&str>) -> ApiResult<Self> {
         let value = query_value(query, "resolution");
@@ -136,7 +208,10 @@ impl StreamResolution {
 pub struct WebStreamConfig {
     pub port: u16,
     pub auth_header: String,
+    #[serde(default)]
     pub hosts: BTreeMap<String, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pair_device_name: Option<String>,
 }
 
 impl WebStreamConfig {
@@ -153,6 +228,14 @@ impl WebStreamConfig {
             self.hosts.keys().all(|id| valid_id(id)),
             "Web 串流主机 ID 无效"
         );
+        ensure!(
+            self.pair_device_name.as_deref().is_none_or(|name| {
+                !name.trim().is_empty()
+                    && name.len() <= 128
+                    && name.chars().all(|ch| !ch.is_control())
+            }),
+            "Web 串流配对设备名称无效"
+        );
         Ok(())
     }
 
@@ -160,73 +243,85 @@ impl WebStreamConfig {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port)
     }
 
-    pub fn available(&self, id: &str) -> bool {
-        self.hosts.contains_key(id)
-    }
-
-    pub fn host_id(&self, gateway_id: u32) -> Option<&str> {
-        self.hosts
-            .iter()
-            .find_map(|(host, id)| (*id == gateway_id).then_some(host.as_str()))
-    }
-
-    pub async fn desktop(
+    async fn desktop(
         &self,
         host: &PublicHost,
-        resolution: StreamResolution,
+        gateway_host: u32,
+        options: LaunchOptions,
         pages: &StreamPages,
     ) -> ApiResult<Response> {
-        if !host.online {
-            return Err(ApiError::conflict("Sunshine 主机已离线"));
-        }
-        let gateway_host = self
-            .hosts
-            .get(&host.id)
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "这台主机尚未启用网页串流"))?;
-
-        let info = self
-            .get_json(&format!("{WATCH}/api/host?host_id={gateway_host}"))
-            .await?;
-        if !info["host"]["unique_id"]
-            .as_str()
-            .is_some_and(|id| id.eq_ignore_ascii_case(&host.id))
-        {
-            return Err(ApiError::conflict("网关识别到的主机与当前 Sunshine 不一致"));
-        }
-        if info["host"]["paired"].as_str() != Some("Paired") {
-            return Err(ApiError::conflict("Web 串流网关需要重新与 Sunshine 配对"));
-        }
-
-        let data = self
-            .get_json(&format!("{WATCH}/api/apps?host_id={gateway_host}"))
-            .await?;
-        let app_id = data["apps"]
+        let apps = self.apps(host, gateway_host).await?;
+        let app = apps["apps"]
             .as_array()
             .and_then(|apps| {
-                apps.iter().find(|app| {
-                    app["title"]
-                        .as_str()
-                        .is_some_and(|title| title.eq_ignore_ascii_case("Desktop"))
+                apps.iter().find(|app| match options.app {
+                    Some(id) => app["app_id"].as_u64() == Some(u64::from(id)),
+                    None => is_desktop(app),
                 })
             })
-            .and_then(|app| app["app_id"].as_u64())
+            .ok_or_else(|| {
+                ApiError::conflict(if options.app.is_some() {
+                    "Sunshine 应用列表中找不到所选应用，请刷新列表"
+                } else {
+                    "Sunshine 应用列表中找不到 Desktop，请从「应用」选择"
+                })
+            })?;
+        let app_id = app["app_id"]
+            .as_u64()
             .and_then(|id| u32::try_from(id).ok())
-            .ok_or_else(|| ApiError::conflict("Sunshine 应用列表中找不到 Desktop"))?;
-        // Keep the protocol client and media session in the upstream player.
-        let video = resolution.player_query();
-        let launch = pages
-            .issue(&host.id, app_id)
-            .await
-            .map_err(ApiError::internal)?;
-        let url = format!(
-            "{WATCH}/stream.html?hostId={gateway_host}&appId={app_id}&{video}&fps=60&hdr=false&language=zh-CN&hubLaunch={launch}"
+            .ok_or_else(gateway_unavailable)?;
+        let mut url = format!(
+            "{WATCH}/stream.html?hostId={gateway_host}&appId={app_id}&{}&language=zh-CN",
+            options.player_query()
         );
+        if is_desktop(app) {
+            let launch = pages
+                .issue(&host.id, app_id)
+                .await
+                .map_err(ApiError::internal)?;
+            url.push_str(&format!("&hubLaunch={launch}"));
+        }
         Response::builder()
             .status(StatusCode::SEE_OTHER)
             .header(header::LOCATION, url)
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::empty())
             .map_err(ApiError::internal)
+    }
+
+    async fn apps(&self, host: &PublicHost, gateway_host: u32) -> ApiResult<Value> {
+        if !host.online {
+            return Err(ApiError::conflict("Sunshine 主机已离线"));
+        }
+        let info = self
+            .get_json(&format!("{WATCH}/api/host?host_id={gateway_host}"))
+            .await
+            .map_err(|error| error.with_code("gateway_host_unavailable"))?;
+        if !info["host"]["unique_id"]
+            .as_str()
+            .is_some_and(|id| id.eq_ignore_ascii_case(&host.id))
+        {
+            return Err(ApiError::conflict("网关识别到的主机与当前 Sunshine 不一致")
+                .with_code("gateway_host_unavailable"));
+        }
+        if info["host"]["paired"].as_str() != Some("Paired") {
+            return Err(ApiError::conflict("网页串流需要重新与 Sunshine 配对")
+                .with_code("gateway_host_unavailable"));
+        }
+
+        let data = self
+            .get_json(&format!("{WATCH}/api/apps?host_id={gateway_host}"))
+            .await?;
+        let rows = data["apps"].as_array().ok_or_else(gateway_unavailable)?;
+        let apps: Vec<_> = rows
+            .iter()
+            .filter_map(|app| {
+                let id = u32::try_from(app["app_id"].as_u64()?).ok()?;
+                let title = app["title"].as_str()?;
+                Some(json!({"app_id": id, "title": title}))
+            })
+            .collect();
+        Ok(json!({"apps": apps}))
     }
 
     async fn connect(&self) -> ApiResult<TcpStream> {
@@ -250,7 +345,7 @@ impl WebStreamConfig {
         serde_json::from_slice(&bytes).map_err(|_| gateway_unavailable())
     }
 
-    pub async fn proxy(
+    async fn proxy(
         &self,
         mut request: Request,
         lease: Option<SessionLease>,
@@ -456,10 +551,10 @@ fn gateway_unavailable() -> ApiError {
     ApiError::upstream("无法连接本机 Web 串流网关，请确认 Moonlight Web 正在运行")
 }
 
-pub fn add_stream_flag(record: &mut Value, configured: Option<&WebStreamConfig>, id: &str) {
-    if configured.is_some_and(|gateway| gateway.available(id)) {
-        record["web_stream"] = json!(true);
-    }
+fn is_desktop(app: &Value) -> bool {
+    app["title"]
+        .as_str()
+        .is_some_and(|title| title.eq_ignore_ascii_case("Desktop"))
 }
 
 #[cfg(test)]
