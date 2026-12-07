@@ -1,0 +1,17 @@
+services:
+  hub:
+    image: ${HUB_IMAGE:-moonlight-hub:local}
+    build: .
+    network_mode: host
+    user: "${HUB_UID:-10001}:${HUB_GID:-10001}"
+    env_file: .env
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false
+    init: true
+    restart: unless-stopped
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]

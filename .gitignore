@@ -1,0 +1,14 @@
+/target/
+__pycache__/
+hub.json
+hosts.json
+pairing-settings.json
+hub-access.json
+automatic-mouse.json
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+/data/
+.DS_Store

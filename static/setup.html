@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#11141a">
+  <title>首次设置 · Moonlight Hub</title>
+  <link rel="icon" type="image/png" href="/hub-logo.png">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/setup.js"></script>
+</head>
+<body>
+  <header class="top"><div class="wrap top-inner">
+    <a class="brand" href="/"><img class="brand-mark" src="/hub-logo.png" width="32" height="32" alt="">Moonlight Hub</a>
+  </div></header>
+  <main class="wrap setup">
+    <div class="heading">
+      <div><h1>首次设置</h1><p id="setup-intro">设置 Hub 登录账号和主机发现。</p></div>
+    </div>
+    <form id="setup-account" method="post" class="card setup-form" hidden>
+      <h2>创建 Hub 账号</h2>
+      <label>用户名<input name="username" value="hub" autocomplete="username" maxlength="128" required></label>
+      <label>密码<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required></label>
+      <label>确认密码<input name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="256" required></label>
+      <label id="setup-code" hidden>首次设置验证码<input name="code" autocomplete="off" maxlength="32" disabled>
+        <small>在启动 Hub 的终端或容器日志中查看。</small>
+      </label>
+      <p class="form-message" role="status"></p>
+      <button class="primary" type="submit">创建账号</button>
+    </form>
+    <form id="setup-form" class="card setup-form" hidden>
+      <fieldset id="setup-options" disabled>
+        <legend>主机发现</legend>
+        <section class="discovery-section" aria-label="扫描范围">
+          <label class="discovery-option"><span>自动识别局域网<small>随 Hub 所在网络更新扫描范围。</small></span><input id="auto-networks" class="discovery-switch" type="checkbox" role="switch" checked></label>
+          <div id="setup-detected" class="discovery-ranges">
+            <p>本机识别到的网段</p>
+            <ul id="detected-networks" class="network-list" aria-label="本机识别到的网段"></ul>
+            <p id="detected-networks-empty" class="network-empty" hidden>暂无可扫描网段，仍可继续设置。</p>
+          </div>
+          <details id="setup-networks-details" class="discovery-manual">
+            <summary>补充扫描网段</summary>
+            <div class="discovery-networks">
+              <textarea id="manual-network" rows="2" autocapitalize="off" spellcheck="false" aria-label="手动扫描范围" aria-describedby="setup-networks-help"></textarea>
+              <small id="setup-networks-help">每行填一个 IPv4 网段或地址。适用于 Hub 能访问的其他网络。</small>
+            </div>
+          </details>
+        </section>
+        <section class="discovery-section" aria-label="发现方式">
+          <label class="discovery-option"><span>定时扫描<small>每分钟检查一次扫描范围。</small></span><input id="scan-fallback" class="discovery-switch" type="checkbox" role="switch" checked></label>
+        </section>
+        <div class="discovery-footer">
+          <p id="setup-message" class="form-message" role="status">正在读取本机网段…</p>
+          <button class="primary" type="submit">保存并发现主机</button>
+        </div>
+      </fieldset>
+    </form>
+  </main>
+</body>
+</html>

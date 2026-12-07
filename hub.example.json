@@ -1,0 +1,11 @@
+{
+  "bind": "127.0.0.1",
+  "port": 8080,
+  "managed_access": true,
+  "auto_networks": true,
+  "networks": [],
+  "mdns": true,
+  "scan": true,
+  "mappings": {},
+  "sunshine": {}
+}

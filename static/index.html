@@ -1,0 +1,299 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Moonlight Hub</title>
+  <link rel="icon" type="image/png" href="/hub-logo.png">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="top"><div class="wrap top-inner">
+    <a class="brand" href="/"><img class="brand-mark" src="/hub-logo.png" width="32" height="32" alt="">Moonlight Hub</a>
+    <div class="top-actions">
+      <span id="connection" class="connection" role="status">正在连接</span>
+      <button id="manage-hub-account" type="button" class="ghost" hidden>Hub 账号</button>
+      <button id="logout" type="button" class="ghost" hidden>退出登录</button>
+    </div>
+  </div></header>
+  <main class="wrap">
+    <div class="heading">
+      <div><h1>串流主机</h1><p>连接桌面，管理 Sunshine 主机。</p></div>
+      <div class="actions">
+        <button type="button" id="scan" class="secondary">扫描主机</button>
+        <button type="button" id="add" class="primary"><span aria-hidden="true">＋</span> 新增主机</button>
+      </div>
+    </div>
+    <div class="summary" aria-label="主机统计">
+      <div><span><i class="dot free" aria-hidden="true"></i>空闲</span><strong id="free">–</strong></div>
+      <div><span><i class="dot busy" aria-hidden="true"></i>会话占用</span><strong id="busy">–</strong></div>
+      <div><span><i class="dot" aria-hidden="true"></i>离线</span><strong id="offline">–</strong></div>
+      <div id="unknown-stat" hidden><span><i class="dot unknown" aria-hidden="true"></i>状态未知</span><strong id="unknown">–</strong></div>
+    </div>
+    <div class="list-heading">
+      <h2>主机列表</h2>
+      <details class="discovery">
+        <summary><i id="discovery-dot" class="dot" aria-hidden="true"></i>发现状态</summary>
+        <div class="discovery-panel">
+          <dl>
+            <dt>mDNS 自动发现</dt><dd id="discovery">正在读取</dd>
+            <dt>定时扫描</dt><dd id="automatic-scan">—</dd>
+            <dt>最近扫描</dt><dd id="last-scan">—</dd>
+          </dl>
+          <button id="open-discovery-settings" type="button" class="secondary">发现设置</button>
+        </div>
+      </details>
+    </div>
+    <p id="feedback" role="status" class="feedback"></p>
+    <section id="hosts" class="hosts" aria-label="主机列表"></section>
+  </main>
+
+  <template id="host-template">
+    <article class="card">
+      <div class="card-top">
+        <span class="device" aria-hidden="true"><i></i></span>
+        <div class="host-title"><h3></h3></div>
+        <span class="state"><i class="dot" aria-hidden="true"></i><span></span></span>
+      </div>
+      <div class="address">
+        <div><span>Moonlight 连接地址</span><code class="connect-address"></code><p class="copy-note" role="status"></p></div>
+        <button class="ghost copy" type="button">复制</button>
+      </div>
+      <div class="card-actions">
+        <div class="watch-actions" hidden>
+          <a class="primary action-watch" target="_blank" rel="noopener"><span aria-hidden="true" class="play-icon"></span>网页串流</a>
+          <button class="secondary action-resolution" type="button" title="选择串流分辨率">1080p</button>
+        </div>
+        <button class="secondary action-settings" type="button">管理 Sunshine</button>
+        <button class="secondary action-pair" type="button" hidden>PIN 配对</button>
+      </div>
+      <p class="pairing-hint" hidden></p>
+      <details class="host-details">
+        <summary>主机详情</summary>
+        <dl>
+          <dt>Sunshine 主机名</dt><dd class="hostname"></dd>
+          <dt>主机 ID</dt><dd class="host-id"></dd>
+          <dt>发现来源</dt><dd class="sources"></dd>
+          <dt>当前应用 ID</dt><dd class="app-id"></dd>
+          <dt>上次确认</dt><dd class="last-seen"></dd>
+        </dl>
+        <div class="host-detail-actions" hidden>
+          <button class="ghost rename-host" type="button">编辑名称</button>
+          <button class="ghost danger remove-host" type="button">删除主机</button>
+        </div>
+      </details>
+    </article>
+  </template>
+
+  <dialog id="discovery-settings" aria-labelledby="discovery-title">
+    <form id="discovery-form" method="dialog">
+      <div class="dialog-heading"><h2 id="discovery-title">发现设置</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <fieldset disabled>
+        <section class="discovery-section" aria-label="扫描范围">
+          <label class="discovery-option"><span>自动识别局域网<small>随 Hub 所在网络更新扫描范围。</small></span><input name="auto_networks" type="checkbox" role="switch" class="discovery-switch"></label>
+          <label id="scan-interface-field" class="discovery-interface">扫描网卡
+            <select name="scan_interface"><option value="">所有可用网卡</option></select>
+          </label>
+          <div class="discovery-ranges">
+            <p>当前扫描范围</p>
+            <ul id="active-networks" class="network-list" aria-label="当前扫描范围"></ul>
+            <p id="active-networks-empty" class="network-empty" hidden>暂无可扫描网段</p>
+          </div>
+          <details id="discovery-manual" class="discovery-manual">
+            <summary>补充扫描网段</summary>
+            <div class="discovery-networks">
+              <textarea id="discovery-networks" name="networks" rows="2" spellcheck="false" autocapitalize="off" aria-label="手动扫描范围" aria-describedby="discovery-networks-help"></textarea>
+              <small id="discovery-networks-help">每行填一个 IPv4 网段或地址。适用于 Hub 能访问的其他网络。</small>
+            </div>
+          </details>
+        </section>
+        <section class="discovery-section" aria-label="发现方式">
+          <label class="discovery-option"><span>局域网广播<small>通过 mDNS 发现上线的主机。</small></span><input name="mdns" type="checkbox" role="switch" class="discovery-switch"></label>
+          <label class="discovery-option"><span>定时扫描<small>每分钟检查一次扫描范围。</small></span><input name="scan" type="checkbox" role="switch" class="discovery-switch"></label>
+        </section>
+        <div class="discovery-footer">
+          <p class="form-message" role="status"></p>
+          <button class="primary submit" type="submit">保存设置</button>
+        </div>
+      </fieldset>
+    </form>
+  </dialog>
+
+  <dialog id="hub-account-dialog" aria-labelledby="hub-account-title">
+    <form id="hub-account-form" method="post">
+      <div class="dialog-heading"><h2 id="hub-account-title">Hub 账号</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <fieldset disabled>
+        <label>用户名<input name="username" autocomplete="username" maxlength="128" required></label>
+        <label>当前密码<input name="current_password" type="password" autocomplete="current-password" required></label>
+        <label>新密码（可选）<input name="password" type="password" autocomplete="new-password" minlength="8" maxlength="256" placeholder="留空沿用当前密码"></label>
+        <label>确认新密码<input name="confirm_password" type="password" autocomplete="new-password" minlength="8" maxlength="256"></label>
+        <p>修改后需要重新登录 Hub。</p>
+        <button class="primary submit" type="submit">保存账号</button>
+      </fieldset>
+      <p class="form-message" role="status"></p>
+    </form>
+  </dialog>
+
+  <dialog id="rename-dialog" aria-labelledby="rename-title">
+    <form id="rename-form" method="dialog">
+      <div class="dialog-heading"><h2 id="rename-title">编辑主机名称</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <label>显示名称（可选）<input name="alias" maxlength="80" autofocus></label>
+      <p>留空使用 Sunshine 主机名。</p>
+      <p class="form-message" role="status"></p>
+      <button class="primary submit" type="submit">保存名称</button>
+    </form>
+  </dialog>
+
+  <dialog id="resolution-dialog" aria-labelledby="resolution-title">
+    <form id="resolution-form" method="dialog">
+      <div class="dialog-heading"><h2 id="resolution-title">网页串流分辨率</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <p id="resolution-host"></p>
+      <label>分辨率
+        <select id="resolution-choice">
+          <option value="720p">720p · 1280 × 720</option>
+          <option value="1080p">1080p · 1920 × 1080</option>
+          <option value="1440p">1440p · 2560 × 1440</option>
+          <option value="4k">4K · 3840 × 2160</option>
+          <option value="custom">自定义</option>
+        </select>
+      </label>
+      <fieldset id="resolution-custom" class="resolution-custom" hidden disabled>
+        <label>宽度（像素）<input id="resolution-width" type="number" min="320" max="8192" step="2" required></label>
+        <label>高度（像素）<input id="resolution-height" type="number" min="320" max="8192" step="2" required></label>
+      </fieldset>
+      <button class="primary submit" type="submit">保存分辨率</button>
+    </form>
+  </dialog>
+
+  <dialog id="add-dialog" aria-labelledby="add-title">
+    <form id="add-form">
+      <div class="dialog-heading"><h2 id="add-title">新增主机</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <p>输入 Hub 在内网可以访问的地址。</p>
+      <label>IPv4 或 DNS 主机名<input name="address" required maxlength="253" placeholder="192.168.1.50"></label>
+      <label>GameStream HTTP 端口<input name="port" type="number" min="1029" max="65514" value="47989" required></label>
+      <label>显示名称（可选）<input name="alias" maxlength="80" placeholder="书房游戏机"></label>
+      <p class="form-message" role="status"></p>
+      <button class="primary submit" type="submit">验证并添加</button>
+    </form>
+  </dialog>
+  <dialog id="settings-dialog" aria-labelledby="settings-title">
+    <form id="settings-form">
+      <div class="dialog-heading"><h2 id="settings-title">配置配对</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <p id="settings-guide"></p>
+      <fieldset disabled>
+        <label>Sunshine 管理账号<input name="username" maxlength="128" autocomplete="off" required></label>
+        <label>Sunshine 管理密码<input name="password" type="password" maxlength="1024" autocomplete="new-password"></label>
+        <label id="settings-confirm" hidden>确认 Sunshine 管理密码<input name="confirm_password" type="password" maxlength="1024" autocomplete="new-password" disabled required></label>
+        <label id="settings-rebind" hidden><span><input name="rebind" type="checkbox"> 重新确认这台主机</span><small>请确认这是你自己的 Sunshine 主机，并重新输入管理密码。</small></label>
+        <div class="settings-actions">
+          <button class="secondary" type="submit" value="test">测试连接</button>
+          <button class="primary submit" type="submit" value="save">验证并保存</button>
+        </div>
+      </fieldset>
+      <p class="form-message" role="status"></p>
+    </form>
+  </dialog>
+  <dialog id="manage-dialog" class="manager" aria-labelledby="manage-title">
+    <div class="manage-header">
+      <div class="manage-heading">
+        <h2 id="manage-title">管理 Sunshine</h2>
+        <span id="manage-host-state" class="state" role="status"><i class="dot" aria-hidden="true"></i><span></span></span>
+      </div>
+      <div id="manage-watch" class="watch-actions" hidden>
+        <a class="primary action-watch" target="_blank" rel="noopener"><span aria-hidden="true" class="play-icon"></span>网页串流</a>
+        <button class="secondary action-resolution" type="button" title="选择串流分辨率">1080p</button>
+      </div>
+      <button class="dismiss" type="button" aria-label="关闭">×</button>
+    </div>
+    <div class="manage-body">
+      <div class="manage-toolbar">
+        <div role="group" aria-label="管理内容">
+          <button id="manage-apps-tab" type="button" class="secondary" aria-controls="manage-apps" aria-pressed="true">应用列表</button>
+          <button id="manage-streaming-tab" type="button" class="secondary" aria-controls="manage-streaming" aria-pressed="false">串流设置</button>
+        </div>
+        <div class="manage-host-actions">
+          <button id="manage-rename-host" type="button" class="ghost">编辑名称</button>
+          <button id="manage-account" type="button" class="ghost">Sunshine 账号</button>
+        </div>
+      </div>
+      <p id="manage-message" class="form-message" role="status"></p>
+      <button id="manage-reload" class="secondary" type="button" hidden>重新读取</button>
+      <section id="manage-apps" aria-label="应用列表" hidden>
+        <div class="manage-app-actions">
+          <button id="manage-add-app" type="button" class="secondary">新增应用</button>
+        </div>
+        <ul id="manage-app-list"></ul>
+        <p id="manage-app-feedback" class="form-message" role="status"></p>
+        <form id="manage-app-form" hidden>
+          <h3 id="manage-app-heading"></h3>
+          <label>应用名称<input name="name" required maxlength="128"></label>
+          <label>启动命令（可选）<input name="command" maxlength="2048" spellcheck="false">
+            <small>填写 Sunshine 主机上的程序路径和参数。留空时进入桌面。</small>
+          </label>
+          <div class="settings-actions">
+            <button class="primary" type="submit">保存应用</button>
+            <button id="manage-cancel-app" class="secondary" type="button">取消</button>
+            <p class="form-message" role="status"></p>
+          </div>
+        </form>
+      </section>
+      <section id="manage-streaming" aria-label="串流设置" hidden>
+        <div id="manage-auto-mouse" class="manage-setting" hidden>
+          <div>
+            <h3 id="manage-auto-mouse-title">自动鼠标</h3>
+            <p id="manage-auto-mouse-status"></p>
+          </div>
+          <button id="manage-auto-mouse-toggle" class="manage-switch" type="button" role="switch" aria-labelledby="manage-auto-mouse-title" aria-describedby="manage-auto-mouse-status" aria-checked="false" disabled></button>
+        </div>
+        <details id="manage-advanced" class="manage-advanced">
+          <summary>高级设置</summary>
+          <form id="manage-stream-form">
+            <label>最高串流码率（Mbps）
+              <input name="max_bitrate" type="number" min="0" max="2147483.647" step="0.001" placeholder="由客户端请求">
+            </label>
+            <div class="manage-codecs">
+              <label>HEVC<select name="hevc_mode"></select></label>
+              <label>AV1<select name="av1_mode"></select></label>
+            </div>
+            <div class="settings-actions">
+              <button id="manage-save-streaming" class="primary" type="submit" disabled>保存设置</button>
+              <p class="form-message" role="status"></p>
+            </div>
+          </form>
+        </details>
+        <section class="manage-session" aria-labelledby="manage-session-title">
+          <h3 id="manage-session-title">会话管理</h3>
+          <p id="manage-session-state"></p>
+          <p id="manage-restart-notice" class="manage-notice" role="status" hidden>设置已保存，重启 Sunshine 后生效。</p>
+          <p id="manage-restart-status" class="manage-notice" role="status" hidden></p>
+          <div class="settings-actions">
+            <button id="manage-end-session" class="secondary danger" type="button">结束当前会话</button>
+            <button id="manage-restart" class="secondary" type="button">重启 Sunshine</button>
+            <button id="manage-force-restart" class="secondary danger" type="button" hidden>强制重启</button>
+          </div>
+        </section>
+      </section>
+    </div>
+    <footer class="manage-footer">
+      <p id="manage-remove-feedback" class="form-message" role="status"></p>
+      <button id="manage-remove-host" class="ghost danger" type="button">删除主机</button>
+    </footer>
+  </dialog>
+  <dialog id="pair-dialog" aria-labelledby="pair-title">
+    <form id="pair-form">
+      <div class="dialog-heading"><h2 id="pair-title">PIN 配对</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <p id="pair-guide"></p>
+      <label>待配对设备<select name="pairing_id" required></select></label>
+      <div class="pairing-status">
+        <p id="queue-message" role="status"></p>
+        <button type="button" id="refresh-pair" class="secondary refresh-pair">刷新请求</button>
+      </div>
+      <label>设备名称<input name="name" required maxlength="128" placeholder="例如 我的笔记本"></label>
+      <label>Moonlight 显示的四位 PIN<input name="pin" inputmode="numeric" pattern="[0-9]{4}" maxlength="4" autocomplete="off" required placeholder="0000"></label>
+      <p class="form-message" role="status"></p>
+      <button class="primary submit" type="submit" disabled>批准配对</button>
+    </form>
+  </dialog>
+</body>
+</html>

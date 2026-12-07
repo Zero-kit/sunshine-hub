@@ -1,0 +1,111 @@
+const OFFICE_KEYS = new Set(["KeyA", "KeyC", "KeyF", "KeyS", "KeyV", "KeyX", "KeyZ"]);
+const MODIFIERS = new Set(["MetaLeft", "MetaRight", "ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight", "AltLeft", "AltRight"]);
+
+export function shortcutRoute(client, host) {
+  if (host === "macos" && (client === "windows" || client === "linux")) return { from: "Control", to: "Meta" };
+  if (client === "macos" && (host === "windows" || host === "linux")) return { from: "Meta", to: "Control" };
+  return null;
+}
+
+export function shortcutInput(send) {
+  let modifier = null;
+  let forwarded = false;
+  let used = false;
+  const converted = new Map();
+  const suppressedReleases = new Set();
+
+  function of(event) {
+    return { code: event.code, key: event.key, location: event.location,
+      ctrlKey: event.ctrlKey, metaKey: event.metaKey, shiftKey: event.shiftKey, altKey: event.altKey };
+  }
+
+  function adapt(event, to) {
+    return { ...event, metaKey: to === "Meta", ctrlKey: to === "Control" };
+  }
+
+  function destination(route, pressed, event) {
+    const side = modifier.code.endsWith("Right") ? "Right" : "Left";
+    return { ...event, code: route.to + side, key: route.to, location: side === "Right" ? 2 : 1,
+      metaKey: pressed && route.to === "Meta", ctrlKey: pressed && route.to === "Control" };
+  }
+
+  function releaseConverted(event, suppressPhysicalRelease) {
+    if (!converted.size) return;
+    let route;
+    for (const [code, value] of converted) {
+      route = value.route;
+      send("keyup", adapt(value.event, route.to));
+      if (suppressPhysicalRelease) suppressedReleases.add(code);
+    }
+    converted.clear();
+    send("keyup", destination(route, false, event));
+  }
+
+  function clear() {
+    modifier = null;
+    forwarded = false;
+    used = false;
+    converted.clear();
+    suppressedReleases.clear();
+  }
+
+  function handle(event, route) {
+    if (!route) return false;
+    const { code, type } = event;
+    const down = type === "keydown";
+    const plain = of(event);
+
+    if (!down && suppressedReleases.delete(code)) return true;
+    if (down && !event.repeat) suppressedReleases.delete(code);
+
+    if (down && !modifier && (code === route.from + "Left" || code === route.from + "Right") &&
+      !event.altKey && !(route.from === "Control" ? event.metaKey : event.ctrlKey)) {
+      modifier = plain;
+      return true;
+    }
+    if (!modifier) return false;
+
+    if (code === modifier.code) {
+      if (down) return !forwarded;
+      releaseConverted(plain, true);
+      if (!forwarded && !used) {
+        send("keydown", modifier);
+        send("keyup", plain);
+      }
+      const swallow = !forwarded;
+      modifier = null;
+      forwarded = false;
+      used = false;
+      return swallow;
+    }
+
+    const active = converted.get(code);
+    if (active) {
+      if (down) return true;
+      send("keyup", adapt(plain, route.to));
+      converted.delete(code);
+      if (!converted.size) send("keyup", destination(route, false, plain));
+      return true;
+    }
+
+    if (!down || forwarded) return false;
+    if (code === "ShiftLeft" || code === "ShiftRight") return false;
+    const destinationIsHeld = route.to === "Meta" ? event.metaKey : event.ctrlKey;
+    if (!event.altKey && !destinationIsHeld && OFFICE_KEYS.has(code) && !(event.shiftKey && code === "KeyV")) {
+      if (!converted.size) send("keydown", destination(route, true, plain));
+      converted.set(code, { route, event: plain });
+      used = true;
+      send("keydown", adapt(plain, route.to));
+      return true;
+    }
+
+    if (!MODIFIERS.has(code) || !event.repeat) {
+      releaseConverted(plain, true);
+      send("keydown", modifier);
+      forwarded = true;
+    }
+    return false;
+  }
+
+  return { handle, clear };
+}

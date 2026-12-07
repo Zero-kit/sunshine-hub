@@ -1,0 +1,65 @@
+// Moonlight Web Stream v3.0.2 sends one video frame per binary message, with
+// a channel byte, keyframe flag, and four-byte timestamp before the frame.
+const VIDEO_CHANNEL = 1;
+const VIDEO_HEADER = 6;
+
+export function receiveVideo(socket, now = () => performance.now()) {
+  let bytes = 0;
+  let frames = 0;
+  let lastSample = now();
+
+  function count({ data }) {
+    if (!(data instanceof ArrayBuffer) || data.byteLength <= VIDEO_HEADER) return;
+    if (new DataView(data).getUint8(0) !== VIDEO_CHANNEL) return;
+    bytes += data.byteLength - VIDEO_HEADER;
+    frames += 1;
+  }
+
+  socket.addEventListener("message", count);
+  return {
+    sample() {
+      const time = now();
+      const seconds = (time - lastSample) / 1000;
+      if (seconds < 0.5 || socket.readyState !== 1) return null;
+      const received = { mbps: bytes * 8 / seconds / 1_000_000, fps: frames / seconds };
+      bytes = frames = 0;
+      lastSample = time;
+      return received;
+    },
+    stop() {
+      socket.removeEventListener("message", count);
+    },
+  };
+}
+
+function measured(value) {
+  return Number.isFinite(value) && value >= 0;
+}
+
+function ms(value) {
+  if (!measured(value)) return null;
+  return (value > 0 && value < 1 ? "<1" : Math.round(value)) + " ms";
+}
+
+export function networkReadout(stats, protocol, received) {
+  const resolution = String(stats.resolution || "").match(/Width: (\d+), Height: (\d+)(?:, Fps: (\d+))?/);
+  const targetFps = Number(resolution?.[3]);
+  const bitrate = received?.mbps;
+  const metrics = [
+    ["视频接收码率", measured(bitrate) ? bitrate.toFixed(bitrate >= 10 ? 1 : 2) + " Mbps" : null],
+    ["视频接收帧率", measured(received?.fps) ? Math.round(received.fps) + " 帧/秒" : null],
+    ["浏览器 ↔ 网关", ms(stats.relayToClientRttMs)],
+    ["网关 ↔ Sunshine", ms(stats.hostToRelayRttMs)],
+  ].filter(([, value]) => value !== null);
+  if (!received && measured(stats.currentFps)) metrics.unshift(["浏览器视频帧率", Math.round(stats.currentFps) + " 帧/秒"]);
+
+  const variation = ms(stats.hostToRelayRttVarianceMs);
+  const detail = [
+    protocol,
+    typeof stats.codec === "string" ? stats.codec.toUpperCase() : "",
+    Number(resolution?.[1]) > 0 && Number(resolution?.[2]) > 0 ? resolution[1] + " × " + resolution[2] : "",
+    targetFps > 0 ? "目标 " + targetFps + " 帧/秒" : "",
+  ].filter(Boolean).join(" · ");
+
+  return { metrics, detail, variation };
+}

@@ -1,0 +1,711 @@
+"""Exercise the Hub over HTTP with a simulated Sunshine host and a persistent volume."""
+
+import argparse
+import base64
+import contextlib
+import hashlib
+import hmac
+import http.client
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+from urllib.parse import parse_qs, urlsplit
+
+
+STATIC = Path(__file__).resolve().parents[1] / "static"
+HOST_ID = "fixture-id"
+PAIR_ID = "0123456789abcdef0123456789abcdef"
+PAIR_PATH = f"/api/hosts/{HOST_ID}/pairings"
+SETTINGS = f"/api/hosts/{HOST_ID}/pairing-settings"
+AUTH = "Basic " + base64.b64encode(b"sunshine:fixture-password").decode()
+
+
+def certificate(directory, name):
+    key = directory / f"{name}.key"
+    cert = directory / f"{name}.pem"
+    subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", key, "-out", cert, "-days", "1", "-subj", "/CN=Sunshine fixture"],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(cert, key)
+    fingerprint = hashlib.sha256(ssl.PEM_cert_to_DER_cert(cert.read_text())).hexdigest()
+    return context, fingerprint
+
+
+class Fixture(BaseHTTPRequestHandler):
+    def respond(self, body, status=200, headers=None):
+        if isinstance(body, dict):
+            body = json.dumps(body).encode()
+        self.send_response(status)
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/serverinfo":
+            # Sunshine can omit HttpsPort. Hub derives it from the HTTP port.
+            return self.respond(b'<root status_code="200"><hostname>Sunshine fixture</hostname>'
+                                b'<uniqueid>fixture-id</uniqueid><state>'
+                                + getattr(self.server, "stream_state", b"SUNSHINE_SERVER_FREE")
+                                + b'</state><currentgame>123</currentgame></root>')
+        self.server.requests.append((self.command, self.path, self.headers.get("Authorization")))
+        if self.path == "/api/pin" and not self.server.initialized:
+            return self.respond(b"", 307, {"Location": "/welcome"})
+        if self.headers.get("Authorization") != AUTH:
+            return self.respond({}, 401)
+        if urlsplit(self.path).path == "/api/browse":
+            parent = parse_qs(urlsplit(self.path).query)["path"][0]
+            return self.respond({"path": parent, "entries": getattr(self.server, "cursor_reports", [])})
+        if self.path == "/api/apps":
+            return self.respond({"apps": self.server.apps, "env": {"TEST": "keep"}})
+        if self.path == "/api/config":
+            return self.respond({"status": True, "version": "fixture", "platform": "windows",
+                                 **self.server.stream_config})
+        if self.path == "/api/clients/list":
+            return self.respond({"named_certs": self.server.clients})
+        if self.path != "/api/pin":
+            return self.respond({}, 404)
+        self.respond({"pairings": [{"id": PAIR_ID, "name": "Moonlight fixture", "address": "10.0.0.2"},
+                                   {"id": "invalid"}]})
+
+    def do_POST(self):
+        self.server.requests.append((self.command, self.path, self.headers.get("Authorization")))
+        if self.path == "/api/password":
+            if self.server.initialized:
+                return self.respond({}, 401)
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            self.server.initialized = body == {"newUsername": "sunshine",
+                                              "newPassword": "fixture-password",
+                                              "confirmNewPassword": "fixture-password"}
+            return self.respond({"status": self.server.initialized})
+        if self.headers.get("Authorization") != AUTH:
+            return self.respond({}, 401)
+        if self.path == "/api/restart":
+            if getattr(self.server, "drop_restart_response", False):
+                self.close_connection = True
+                return
+            return self.respond(b"")
+        if self.path == "/api/apps/close":
+            self.server.on_close_app()
+            return self.respond({"status": True})
+        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path == "/api/apps":
+            index = body.pop("index")
+            if index == -1:
+                self.server.apps.append(body)
+            else:
+                self.server.apps[index] = body
+            self.server.apps.sort(key=lambda app: app["name"])
+            return self.respond({"status": True})
+        if self.path == "/api/config":
+            self.server.stream_config = body
+            return self.respond({"status": True})
+        if self.path != "/api/pin":
+            return self.respond({}, 404)
+        self.respond({"status": body == {"pairing_id": PAIR_ID, "pin": "0042", "name": "Living room"}})
+
+    def do_DELETE(self):
+        self.server.requests.append((self.command, self.path, self.headers.get("Authorization")))
+        if self.headers.get("Authorization") != AUTH:
+            return self.respond({}, 401)
+        if self.path.startswith("/api/apps/"):
+            self.server.apps.pop(int(self.path.rsplit("/", 1)[1]))
+            return self.respond({"status": True})
+        self.respond({}, 404)
+
+    def log_message(self, *_):
+        pass
+
+
+class GatewayFixture(Fixture):
+    def do_GET(self):
+        route = urlsplit(self.path).path
+        if route == "/watch/api/host":
+            return self.respond({"host": {"unique_id": HOST_ID, "paired": "Paired"}})
+        if route == "/watch/api/apps":
+            return self.respond({"apps": [{"title": "Desktop", "app_id": 123}]})
+        self.respond({}, 404)
+
+
+class SunshineTLS(ThreadingHTTPServer):
+    def __init__(self, address, handler):
+        super().__init__(address, handler)
+        self.requests = []
+        self.initialized = True
+        self.clients = [{"enabled": True}]
+        self.apps = [{"name": "Desktop", "image-path": "desktop.png", "wait-all": False}]
+        self.stream_config = {"max_bitrate": "12345", "hevc_mode": "0", "port": "47989",
+                              "global_prep_cmd": '[{"do":"echo test"}]'}
+
+    def handle_error(self, request, peer):
+        # Hub can close after inspecting the certificate without sending an HTTP request.
+        if not isinstance(sys.exception(), ConnectionResetError):
+            super().handle_error(request, peer)
+
+    def get_request(self):
+        sock, peer = super().get_request()
+        try:
+            sock.settimeout(3)
+            return self.context.wrap_socket(sock, server_side=True), peer
+        except Exception:
+            sock.close()
+            raise
+
+
+@contextlib.contextmanager
+def background(server):
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    with server:
+        thread.start()
+        try:
+            yield server
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+
+
+def request(port, path, auth=None, *, body=None, method=None, headers=None, tls=False, raw_response=False):
+    headers = {"X-Hub-Request": "1", **(headers or {})}
+    if auth is not None:
+        headers["Authorization"] = auth
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    client = (http.client.HTTPSConnection("127.0.0.1", port, timeout=5,
+                                          context=ssl._create_unverified_context())
+              if tls else http.client.HTTPConnection("127.0.0.1", port, timeout=5))
+    with contextlib.closing(client):
+        client.request(method or ("POST" if body is not None else "GET"), path,
+                       json.dumps(body) if body is not None else None, headers)
+        with client.getresponse() as response:
+            raw = response.read()
+            if raw_response:
+                return response.status, response.headers, raw
+            return response.status, json.loads(raw) if response.headers["Content-Type"].startswith("application/json") else raw
+
+
+def wait_for(check, process=None, wait_seconds=5):
+    deadline = time.monotonic() + wait_seconds
+    while time.monotonic() < deadline:
+        if process is not None and process.poll() is not None:
+            raise AssertionError(f"Hub exited with {process.returncode}")
+        try:
+            result = check()
+            if result:
+                return result
+        except ConnectionRefusedError:
+            pass
+        time.sleep(0.05)
+    raise AssertionError("Timed out waiting for Hub")
+
+
+@contextlib.contextmanager
+def hub(command, env, port, *, tls=False, check_binary=None):
+    process = subprocess.Popen(command, env=env)
+    try:
+        wait_for(lambda: request(port, "/healthz", tls=tls) == (200, {"status": "ok"}), process)
+        if check_binary:
+            subprocess.run([check_binary, "--healthcheck"], env=env, check=True)
+        yield process
+    finally:
+        if process.poll() is None:
+            process.terminate()
+        process.wait(timeout=7)
+
+
+def verify_browser_access(port, credentials, auth, *, tls=False, setup=False):
+    origin = f'{"https" if tls else "http"}://127.0.0.1:{port}'
+    browser = {"Origin": origin, "Sec-Fetch-Mode": "same-origin"}
+    navigation = {"Accept": "text/html", "Sec-Fetch-Mode": "navigate"}
+
+    def send(path, **kwargs):
+        return request(port, path, tls=tls, raw_response=True, **kwargs)
+
+    status, headers, _ = send("/", headers=navigation)
+    assert status == 303 and headers["Location"] == "/login" and not headers["WWW-Authenticate"]
+    player = "/watch/desktop/Game-PC?videoSize=1080p"
+    status, headers, _ = send(player, headers=navigation)
+    assert status == 303 and parse_qs(urlsplit(headers["Location"]).query)["next"] == [player]
+    status, _, login_page = send("/login")
+    assert status == 200 and b'rel="icon" type="image/png" href="/hub-logo.png"' in login_page
+    status, headers, logo = send("/hub-logo.png")
+    assert status == 200 and headers["Content-Type"] == "image/png" and logo == (STATIC / "hub-logo.png").read_bytes()
+    assert send("/favicon.ico")[1]["Location"] == "/hub-logo.png"
+    assert send("/api/login", body=credentials, headers={"Origin": "https://other.invalid"})[0] == 403
+    status, headers, _ = send("/api/login", body={**credentials, "password": "incorrect"}, headers=browser)
+    assert status == 401 and not headers["WWW-Authenticate"]
+    status, headers, _ = send("/api/login", body=credentials, headers=browser)
+    assert status == 200
+    cookie, *flags = [part.strip() for part in headers["Set-Cookie"].split(";")]
+    assert {"Path=/", "HttpOnly", "SameSite=Lax", "Max-Age=28800"} <= set(flags)
+    assert ("Secure" in flags) == tls
+    signed_in = {**browser, "Cookie": cookie}
+    assert send("/", headers=signed_in)[0] == 200
+    protected = "/api/setup" if setup else "/api/hosts"
+    assert send(protected, headers=signed_in)[0] == 200
+    assert json.loads(send("/api/session", headers=signed_in)[2]) == {"mode": "web"}
+    assert send(protected, headers={"Cookie": cookie, "Host": f"localhost:{port}"})[0] == 401
+    assert send("/api/logout", body={}, headers={**signed_in, "Sec-Fetch-Site": "cross-site"})[0] == 403
+    status, headers, _ = send("/api/logout", body={}, headers=signed_in)
+    assert status == 200 and "Max-Age=0" in headers["Set-Cookie"]
+    assert send(protected, headers=signed_in)[0] == 401
+    status, headers, _ = send(protected)
+    assert status == 401 and headers["WWW-Authenticate"].startswith("Basic")
+    assert request(port, protected, auth, tls=tls)[0] == 200
+
+
+def verify(binary, old_command, directory):
+    config_path = directory / "hub.json"
+    access_path = directory / "hub-access.json"
+    settings_path = directory / "pairing-settings.json"
+    context, first_pin = certificate(directory, "first")
+    next_context, second_pin = certificate(directory, "second")
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = {**os.environ, "HUB_CONFIG": str(config_path), "HUB_SETUP": "1",
+           "HUB_SETUP_BIND": "127.0.0.1", "HUB_SETUP_PORT": str(port)}
+    for name in ("HUB_USERNAME", "HUB_PASSWORD"):
+        env.pop(name, None)
+
+    with background(ThreadingHTTPServer(("127.0.0.1", 47989), Fixture)):
+        with background(SunshineTLS(("127.0.0.1", 47990), Fixture)) as sunshine:
+            sunshine.context = context
+            with hub(old_command or [binary], env, port, check_binary=None if old_command else binary):
+                if old_command:
+                    credentials = json.loads(access_path.read_text())
+                    assert request(port, "/")[0] == 401
+                else:
+                    assert request(port, "/") == (200, (STATIC / "setup.html").read_bytes())
+                    assert not access_path.exists()
+                    assert request(port, "/api/hosts")[0] == 409
+                    assert request(port, "/api/account/setup") == (200, {"code_required": False})
+                    credentials = {"username": "hub-fixture", "password": "wizard-fixture-only"}
+                    setup = {**credentials, "confirm_password": credentials["password"]}
+                    assert request(port, "/api/account/setup", body=setup, headers={"Origin": "https://other.invalid"})[0] == 403
+                    assert request(port, "/api/account/setup", body=setup, headers={"Host": f"hub.local:{port}"})[0] == 403
+                    status, headers, _ = request(port, "/api/account/setup", body=setup, raw_response=True)
+                    assert status == 200 and "HttpOnly" in headers["Set-Cookie"]
+                    assert request(port, "/api/account/setup", body=setup)[0] == 401
+                    assert "password" not in json.loads(access_path.read_text())
+                assert access_path.stat().st_mode & 0o777 == 0o600
+                auth = "Basic " + base64.b64encode(f'{credentials["username"]}:{credentials["password"]}'.encode()).decode()
+                assert request(port, "/")[0] == 401
+                if not old_command:
+                    verify_browser_access(port, credentials, auth, setup=True)
+                    assert request(port, "/", auth) == (200, (STATIC / "setup.html").read_bytes())
+                assert request(port, "/api/hosts", auth)[0] == 409
+                assert request(port, "/api/setup", auth)[0] == 200
+                options = {"networks": ["127.0.0.1/32"], "scan": True}
+                assert request(port, "/api/setup", auth, body=options, headers={"Origin": "https://other.invalid"})[0] == 403
+                assert request(port, "/api/setup", auth, body={"networks": ["0.0.0.0/0"]})[0] == 400
+                assert request(port, "/api/setup", auth, body=options) == (200, {"status": "ok"})
+                wait_for(lambda: request(port, "/api/hosts", auth)[1]["last_scan"])
+                status, host = request(port, "/api/hosts", auth, body={"address": "localhost", "alias": "游戏电脑"})
+                assert status == 200 and host["name"] == "游戏电脑", (status, host)
+                assert {"scan", "manual"} <= set(host["sources"]), host
+                login = {"username": "sunshine", "password": "fixture-password"}
+                assert request(port, SETTINGS + "/test", auth, body=login) == (200, {"ok": True, "configured": False})
+                assert not settings_path.exists()
+                assert request(port, SETTINGS, auth, body=login) == (200, {"ok": True, "configured": True})
+                assert json.loads(settings_path.read_text())[HOST_ID]["certificate_sha256"] == first_pin
+                assert settings_path.stat().st_mode & 0o777 == 0o600
+
+            saved_access = access_path.read_bytes()
+            saved_settings = settings_path.read_bytes()
+            state_path = directory / "saved-hosts.json"
+            (directory / "hosts.json").rename(state_path)
+            config = json.loads(config_path.read_text())
+            config.update({"state_file": state_path.name, "scan": False, "mdns": False,
+                           "mappings": {"127.0.0.1/32": "10.1.2.3/32"},
+                           "fixture_marker": "keep",
+                           "tls": {"cert": "first.pem", "key": "first.key"}})
+            config_path.write_text(json.dumps(config))
+
+            with hub([binary], env, port, tls=True, check_binary=binary):
+                verify_browser_access(port, credentials, auth, tls=True)
+                def get(path, **kwargs):
+                    return request(port, path, auth, tls=True, **kwargs)
+
+                for route, name in (("/", "index.html"), ("/app.js", "app.js"),
+                                    ("/dropdown.js", "dropdown.js"), ("/style.css", "style.css"),
+                                    ("/setup.js", "setup.js")):
+                    assert get(route) == (200, (STATIC / name).read_bytes())
+                for module in (STATIC / "panel").glob("*.js"):
+                    route = "/panel/" + module.name
+                    assert request(port, route, tls=True)[0] == 401
+                    status, headers, body = get(route, raw_response=True)
+                    assert status == 200 and headers["Content-Type"].startswith("text/javascript")
+                    assert body == module.read_bytes()
+                assert get("/api/setup")[0] == 409
+                assert get("/api/hosts", headers={"X-Hub-Request": "0"})[0] == 403
+
+                def online_host():
+                    status, body = get("/api/hosts")
+                    assert status == 200 and body["mdns"] == "disabled"
+                    return next((host for host in body["hosts"] if host["online"]), None)
+
+                restored = get("/api/hosts")[1]["hosts"][0]
+                assert restored["id"] == HOST_ID and restored["name"] == "游戏电脑"
+                host = wait_for(online_host, wait_seconds=30)
+                assert host["id"] == HOST_ID and host["ip"] == "127.0.0.1"
+                assert host["name"] == "游戏电脑" and host["connect_address"] == "10.1.2.3"
+                assert host["currentgame"] == 123 and host["gamestream_https_port"] == 47984
+                assert host["pairing_configured"] is True
+                assert get("/api/scan", method="POST")[0] == 202
+                assert get(SETTINGS) == (200, {"configured": True, "editable": True, "username": "sunshine"})
+                assert get(PAIR_PATH) == (200, {"pairings": [
+                    {"id": PAIR_ID, "name": "Moonlight fixture", "address": "10.0.0.2"}]})
+                assert get(PAIR_PATH, body={"pairing_id": PAIR_ID, "pin": "0042", "name": " Living room "}) == (200, {"status": True})
+                assert access_path.read_bytes() == saved_access and settings_path.read_bytes() == saved_settings
+
+                sunshine.context = next_context
+                sent = len(sunshine.requests)
+                status, error = get(PAIR_PATH)
+                assert status == 409 and error["code"] == "host_identity_changed"
+                assert len(sunshine.requests) == sent and settings_path.read_bytes() == saved_settings
+                assert get(SETTINGS, body={**login, "rebind": True}) == (200, {"ok": True, "configured": True})
+                assert json.loads(settings_path.read_text())[HOST_ID]["certificate_sha256"] == second_pin
+                assert get(PAIR_PATH)[0] == 200
+
+            with hub([binary], env, port, tls=True):
+                wait_for(lambda: request(port, PAIR_PATH, auth, tls=True)[0] == 200, wait_seconds=30)
+                assert access_path.read_bytes() == saved_access
+                response, headers, _ = request(port, "/api/login", body=credentials, tls=True, raw_response=True)
+                assert response == 200
+                session = {"Cookie": headers["Set-Cookie"].split(";", 1)[0]}
+                new_password = "replacement-fixture-only"
+                change = {"current_password": credentials["password"], "password": new_password, "confirm_password": new_password}
+                endpoint = "/api/account/password"
+                assert request(port, endpoint, body=change, tls=True)[0] == 401
+                assert request(port, endpoint, headers=session, body={**change, "current_password": "wrong"}, tls=True)[0] == 400
+                assert request(port, endpoint, headers=session, body={**change, "confirm_password": "mismatch"}, tls=True)[0] == 400
+                assert request(port, endpoint, headers={**session, "Origin": "https://other.invalid"}, body=change, tls=True)[0] == 403
+                assert request(port, endpoint, headers=session, body=change, tls=True)[0] == 200
+                assert request(port, "/api/hosts", headers=session, tls=True)[0] == 401
+                assert request(port, "/api/hosts", auth, tls=True)[0] == 401
+                auth = "Basic " + base64.b64encode(f'{credentials["username"]}:{new_password}'.encode()).decode()
+                assert request(port, "/api/account", auth, tls=True) == (200, {"username": credentials["username"]})
+                unchanged = {"username": credentials["username"], "current_password": new_password}
+                assert request(port, "/api/account", auth, body=unchanged, tls=True) == (200, {"ok": True, "changed": False})
+                rename_account = {**unchanged, "username": "new-hub-fixture", "password": "", "confirm_password": ""}
+                assert request(port, "/api/account", auth, body={**rename_account, "username": "invalid:name"}, tls=True)[0] == 400
+                assert request(port, "/api/account", auth, body=rename_account, tls=True)[0] == 200
+                assert request(port, "/api/hosts", auth, tls=True)[0] == 401
+                auth = "Basic " + base64.b64encode(f'{rename_account["username"]}:{new_password}'.encode()).decode()
+                assert request(port, "/api/account", auth, tls=True) == (200, {"username": rename_account["username"]})
+                rename_host = "/api/hosts/" + HOST_ID + "/rename"
+                status, host = request(port, rename_host, auth, body={"alias": "  家里的电脑  "}, tls=True)
+                assert status == 200 and host["alias"] == host["name"] == "家里的电脑"
+                assert json.loads(state_path.read_text())[HOST_ID]["manual"]["alias"] == "家里的电脑"
+                remote_writes = sum(method == "POST" for method, _, _ in sunshine.requests)
+                assert request(port, "/api/hosts/" + HOST_ID + "/remove", auth, body={}, tls=True) == (200, {"ok": True})
+                assert request(port, "/api/hosts", auth, tls=True)[1]["hosts"] == []
+                assert HOST_ID not in json.loads(state_path.read_text())
+                assert HOST_ID not in json.loads(settings_path.read_text())
+                assert request(port, "/api/scan", auth, body={}, tls=True)[0] == 202
+                wait_for(lambda: request(port, "/api/hosts", auth, tls=True)[1]["last_scan"])
+                rediscovered = request(port, "/api/hosts", auth, tls=True)[1]["hosts"]
+                assert len(rediscovered) == 1 and rediscovered[0]["id"] == HOST_ID
+                assert rediscovered[0]["sources"] == ["scan"] and rediscovered[0]["name"] != "游戏电脑"
+                assert rediscovered[0]["pairing_configured"] is False
+                status, host = request(port, rename_host, auth, body={"alias": "自动发现的电脑"}, tls=True)
+                assert status == 200 and host["alias"] == host["name"] == "自动发现的电脑"
+                assert json.loads(state_path.read_text())[HOST_ID]["alias"] == "自动发现的电脑"
+                status, host = request(port, rename_host, auth, body={"alias": ""}, tls=True)
+                assert status == 200 and host["alias"] == "" and host["name"] == host["hostname"]
+                assert sum(method == "POST" for method, _, _ in sunshine.requests) == remote_writes
+                assert request(port, "/api/hosts/" + HOST_ID + "/remove", auth, body={}, tls=True) == (200, {"ok": True})
+
+            with hub([binary], env, port, tls=True):
+                assert request(port, "/api/account", auth, tls=True) == (200, {"username": rename_account["username"]})
+                assert request(port, "/api/hosts", auth, tls=True)[1]["hosts"] == []
+                status, host = request(port, "/api/hosts", auth, body={"address": "localhost"}, tls=True)
+                assert status == 200 and host["id"] == HOST_ID
+                discovery = "/api/discovery"
+                assert request(port, discovery, tls=True)[0] == 401
+                status, current = request(port, discovery, auth, tls=True)
+                off = {"mdns": False, "scan": False, "networks": ["127.0.0.1/32"], "mdns_status": "disabled",
+                       "auto_networks": False, "configured_networks": ["127.0.0.1/32"],
+                       "scan_interface": None, "scan_interfaces": current["scan_interfaces"]}
+                assert (status, current) == (200, off)
+                assert request(port, discovery, auth, body={"mdns": False}, tls=True)[0] == 400
+                change = {"mdns": False, "scan": False,
+                          "networks": [" 127.0.0.1 ", "127.0.0.3/31", "127.0.0.1/32"]}
+                assert request(port, discovery, body=change, tls=True)[0] == 401
+                assert request(port, discovery, auth, body=change, headers={"Origin": "https://other.invalid"}, tls=True)[0] == 403
+                previous = config_path.read_bytes()
+                for invalid in ([], ["not-an-ip"], ["127.0.0.0/19"], ["127.0.0.2/32"]):
+                    assert request(port, discovery, auth, body={**change, "networks": invalid}, tls=True)[0] == 400
+                    assert config_path.read_bytes() == previous
+                off["networks"] = ["127.0.0.1/32", "127.0.0.2/31"]
+                off["configured_networks"] = off["networks"]
+                assert request(port, discovery, auth, body=change, tls=True) == (200, off)
+                assert request(port, discovery, auth, tls=True) == (200, off)
+                status, enabled = request(port, discovery, auth, body={"mdns": True, "scan": True}, tls=True)
+                assert status == 200 and enabled["mdns"] and enabled["scan"]
+                assert enabled["mdns_status"] in ("listening", "unavailable")
+                wait_for(lambda: request(port, "/api/hosts", auth, tls=True)[1]["last_scan"])
+                assert request(port, discovery, auth, body={"mdns": False, "scan": True}, tls=True) == (200, {**off, "scan": True})
+                assert json.loads(config_path.read_text())["fixture_marker"] == "keep"
+
+            with hub([binary], env, port, tls=True):
+                assert request(port, discovery, auth, tls=True) == (200, {**off, "scan": True})
+                status, automatic = request(port, discovery, auth, body={"mdns": False, "scan": False,
+                                            "auto_networks": True}, tls=True)
+                assert status == 200 and automatic["auto_networks"]
+                assert automatic["configured_networks"] == off["configured_networks"]
+                assert set(automatic["configured_networks"]) <= set(automatic["networks"])
+                assert json.loads(config_path.read_text())["networks"] == off["configured_networks"]
+                preferences = {"mdns": False, "scan": False, "scan_interface": "fixture-unplugged"}
+                assert request(port, discovery, auth, body={**preferences, "scan_interface": []}, tls=True)[0] == 400
+                status, selected = request(port, discovery, auth, body=preferences, tls=True)
+                assert status == 200 and selected["scan_interface"] == "fixture-unplugged"
+                assert selected["networks"] == off["configured_networks"]
+
+            with hub([binary], env, port, tls=True):
+                status, automatic = request(port, discovery, auth, tls=True)
+                assert status == 200 and automatic["auto_networks"] and not automatic["scan"]
+                assert automatic["configured_networks"] == off["configured_networks"]
+                assert automatic["scan_interface"] == "fixture-unplugged"
+                status, automatic = request(port, discovery, auth, body={**preferences, "scan_interface": None}, tls=True)
+                assert status == 200 and automatic["scan_interface"] is None
+    print("Hub compatibility checks passed.")
+
+
+def verify_sunshine_setup(binary, directory):
+    directory.mkdir()
+    tls, fingerprint = certificate(directory, "setup")
+    config = directory / "hub.json"
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    env = {**os.environ, "HUB_CONFIG": str(config), "HUB_PASSWORD": "test-hub-password",
+           "HUB_USERNAME": "hub"}
+    auth = "Basic " + base64.b64encode(b"hub:test-hub-password").decode()
+    with background(ThreadingHTTPServer(("127.0.0.1", 47989), Fixture)) as discovery:
+        with (background(SunshineTLS(("127.0.0.1", 47990), Fixture)) as sunshine,
+              background(ThreadingHTTPServer(("127.0.0.1", 0), GatewayFixture)) as gateway):
+            config.write_text(json.dumps({"bind": "127.0.0.1", "port": port,
+                                          "networks": ["127.0.0.1/32"], "scan": False, "mdns": False,
+                                          "web_stream": {"port": gateway.server_port,
+                                                         "auth_header": "X-Hub-Stream-" + "a" * 48,
+                                                         "hosts": {HOST_ID: 1}}}))
+            sunshine.context, sunshine.initialized = tls, False
+            with hub([binary], env, port):
+                assert request(port, "/api/hosts", auth, body={"address": "127.0.0.1"})[0] == 200
+                status, settings = request(port, SETTINGS, auth)
+                assert status == 200 and settings["initial_setup"] == fingerprint
+                wait_for(lambda: request(port, "/api/hosts", auth)[1]["hosts"][0].get("setup_status") == "required")
+                path = SETTINGS + "/initialize"
+                login = {"username": "sunshine", "password": "fixture-password",
+                         "confirm_password": "fixture-password", "initial_setup": fingerprint}
+                assert request(port, path, body=login)[0] == 401
+                assert request(port, path, auth, body=login, headers={"Host": "hub.example.invalid"})[0] == 403
+                assert request(port, path, auth, body={**login, "confirm_password": "wrong"})[0] == 400
+                status, error = request(port, path, auth, body={**login, "initial_setup": "0" * 64})
+                assert status == 409 and error["code"] == "host_identity_changed"
+                assert not any(method == "POST" for method, _, _ in sunshine.requests)
+                assert request(port, path, auth, body=login) == (200, {"ok": True, "configured": True})
+                assert sunshine.initialized
+                saved = directory / "pairing-settings.json"
+                assert json.loads(saved.read_text())[HOST_ID]["certificate_sha256"] == fingerprint
+                assert request(port, SETTINGS, auth) == (
+                    200, {"configured": True, "editable": True, "username": "sunshine"})
+                assert request(port, PAIR_PATH, auth)[0] == 200
+                assert request(port, path, auth, body=login)[0] == 409
+                assert [row for row in sunshine.requests if row[0] == "POST"] == [
+                    ("POST", "/api/password", None)]
+                verify_automatic_mouse(port, auth, sunshine, directory)
+                verify_management(port, auth, sunshine, discovery)
+                verify_page_close(port, auth, sunshine, discovery)
+                preferences = {"scan": False, "mdns": False, "networks": ["127.0.0.2"]}
+                assert request(port, "/api/discovery", auth, body=preferences)[0] == 200
+                hosts = request(port, "/api/hosts", auth)[1]["hosts"]
+                assert len(hosts) == 1 and hosts[0]["id"] == HOST_ID and not hosts[0]["online"]
+                assert HOST_ID in json.loads((directory / "hosts.json").read_text())
+                assert request(port, "/api/discovery", auth, body={**preferences, "networks": ["127.0.0.1"]})[0] == 200
+                assert request(port, "/api/hosts", auth)[1]["hosts"][0]["id"] == HOST_ID
+                status, detected = request(port, "/api/discovery", auth,
+                                           body={**preferences, "auto_networks": True, "networks": []})
+                assert status == 200 and detected["auto_networks"] and detected["configured_networks"] == []
+                assert "127.0.0.1/32" not in detected["networks"]
+                assert request(port, "/api/hosts", auth)[1]["hosts"][0]["id"] == HOST_ID
+    print("Sunshine first-run setup and management checks passed.")
+
+
+def verify_management(port, auth, sunshine, discovery):
+    base = f"/api/hosts/{HOST_ID}/manage/"
+    apps = base + "apps"
+    config = base + "streaming"
+    restart = base + "restart"
+    force_restart = restart + "/force"
+    end_session = base + "session/end"
+    assert request(port, apps)[0] == 401
+    assert request(port, apps, auth, headers={"Host": "hub.example.invalid"})[0] == 403
+    status, result = request(port, apps, auth)
+    assert status == 200 and result["apps"] == [{"index": 0, "name": "Desktop", "command": ""}]
+    change = {"action": "save", "revision": result["revision"], "index": 0, "name": "My Desktop", "command": ""}
+    assert request(port, apps, auth, body=change) == (200, {"ok": True})
+    assert sunshine.apps[0]["image-path"] == "desktop.png" and sunshine.apps[0]["wait-all"] is False
+    assert request(port, apps, auth, body=change)[0] == 409
+    result = request(port, apps, auth)[1]
+    assert request(port, apps, auth, body={"action": "save", "revision": result["revision"],
+                                          "name": "Test app", "command": "example.exe"})[0] == 200
+    result = request(port, apps, auth)[1]
+    assert [row["name"] for row in result["apps"]] == ["My Desktop", "Test app"]
+    assert request(port, apps, auth, body={"action": "delete", "revision": result["revision"], "index": 1})[0] == 200
+    assert len(sunshine.apps) == 1
+    status, result = request(port, config, auth)
+    assert status == 200 and result["settings"]["max_bitrate"] == "12345"
+    assert "global_prep_cmd" not in result["settings"]
+    change = {"revision": result["revision"], "settings": {"max_bitrate": 50000, "hevc_mode": 2}}
+    assert request(port, config, auth, body={**change, "settings": {"port": 48000}})[0] == 400
+    assert request(port, config, auth, body=change) == (200, {"ok": True})
+    assert sunshine.stream_config == {"max_bitrate": "50000", "hevc_mode": "2", "port": "47989",
+                                      "global_prep_cmd": '[{"do":"echo test"}]'}
+    assert request(port, config, auth, body=change)[0] == 409
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    status, response = request(port, restart, auth, body={})
+    assert status == 409 and response["code"] == "sunshine_not_idle"
+    assert not any(path == "/api/restart" for _, path, _ in sunshine.requests)
+    assert request(port, force_restart, body={})[0] == 401
+    assert request(port, force_restart, auth, body={}, headers={"Origin": "https://other.invalid"})[0] == 403
+    assert request(port, force_restart, auth, body={}) == (200, {"ok": True})
+    assert sum(path == "/api/restart" for _, path, _ in sunshine.requests) == 1
+    def restart_status():
+        hosts = request(port, "/api/hosts", auth)[1]["hosts"]
+        return next(host for host in hosts if host["id"] == HOST_ID).get("restart_status")
+    assert restart_status() == "waiting"
+    assert request(port, force_restart, auth, body={})[0] == 409
+    wait_for(lambda: restart_status() == "recovered", wait_seconds=8)
+    sunshine.on_close_app = lambda: setattr(discovery, "stream_state", b"SUNSHINE_SERVER_FREE")
+    assert request(port, end_session, auth)[0] == 404
+    assert request(port, end_session, auth, body={}) == (200, {"ok": True})
+    assert any(path == "/api/apps/close" for _, path, _ in sunshine.requests)
+    hosts = request(port, "/api/hosts", auth)[1]["hosts"]
+    assert next(host for host in hosts if host["id"] == HOST_ID)["state"] == "free"
+    sunshine.drop_restart_response = True
+    status, response = request(port, restart, auth, body={})
+    assert status == 502 and response["code"] == "sunshine_restart_unconfirmed"
+    assert restart_status() == "waiting"
+    wait_for(lambda: restart_status() == "reachable", wait_seconds=8)
+
+
+def verify_page_close(port, auth, sunshine, discovery):
+    def launch():
+        status, headers, _ = request(port, f"/watch/desktop/{HOST_ID}", auth, raw_response=True)
+        assert status == 303
+        return headers["Location"]
+
+    def open_page(location):
+        status, page = request(port, location, auth)
+        assert status == 200
+        assert b'rel="icon" type="image/png" href="/hub-logo.png"' in page
+        return re.search(rb'data-stream-page="([0-9a-f]{32})"', page)[1].decode()
+
+    def leave(page, connected=True, headers=None):
+        assert request(port, "/api/stream-pages/leave", auth,
+                       body={"page": page, "connected": connected}, headers=headers) == (200, {"ok": True})
+
+    def ends_issued():
+        return sum(path == "/api/apps/close" for _, path, _ in sunshine.requests)
+
+    def host_record():
+        return next(host for host in request(port, "/api/hosts", auth)[1]["hosts"] if host["id"] == HOST_ID)
+
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    initial = ends_issued()
+    leave(open_page("/watch/stream.html?hostId=1&appId=123"))
+    leave(open_page(launch()), connected=False)
+
+    location = launch()
+    first, second = open_page(location), open_page(launch())
+    leave(first)
+    assert "stream_cleanup" not in host_record()
+    leave(second)
+    assert host_record()["stream_cleanup"] == "waiting"
+    refreshed = open_page(location)
+    assert "stream_cleanup" not in host_record()
+    time.sleep(5.3)
+    assert ends_issued() == initial and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+    beacon = {"X-Hub-Request": "", "Sec-Fetch-Site": "same-origin", "Origin": "null"}
+    assert request(port, "/api/stream-pages/leave", auth, body={"page": refreshed, "connected": True},
+                   headers={**beacon, "Sec-Fetch-Site": "cross-site"})[0] == 403
+    assert request(port, "/api/stream-pages/leave", body={"page": refreshed, "connected": True},
+                   headers=beacon)[0] == 401
+    leave(refreshed, headers=beacon)
+    leave(refreshed)
+    assert host_record()["stream_cleanup"] == "waiting"
+    wait_for(lambda: ends_issued() == initial + 1, wait_seconds=8)
+    assert discovery.stream_state == b"SUNSHINE_SERVER_FREE"
+    wait_for(lambda: host_record()["state"] == "free" and "stream_cleanup" not in host_record())
+
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    sunshine.clients.append({"enabled": True})
+    leave(open_page(launch()))
+    wait_for(lambda: host_record().get("stream_cleanup") == "retained", wait_seconds=8)
+    assert ends_issued() == initial + 1 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+
+
+def verify_automatic_mouse(port, auth, sunshine, directory):
+    endpoint = f"/api/hosts/{HOST_ID}/automatic-mouse"
+    player = "/watch/cursor-state?hostId=1"
+    assert request(port, endpoint, body={"enabled": True})[0] == 401
+    previous = sunshine.apps[0].copy()
+    assert request(port, endpoint, auth, body={"enabled": True}) == (
+        200, {"enabled": True, "mode": None})
+    saved = directory / "automatic-mouse.json"
+    assert saved.stat().st_mode & 0o777 == 0o600
+    settings = json.loads(saved.read_text())[HOST_ID]
+    commands = sunshine.apps[0]
+    assert commands["image-path"] == previous["image-path"]
+    assert commands["prep-cmd"][0]["elevated"] is False
+    assert len(commands["detached"]) == 1
+    assert request(port, endpoint, auth, body={"enabled": True})[0] == 200
+    assert len(sunshine.apps[0]["detached"]) == 1
+
+    key = bytes(settings["key"])
+    now = int(time.time() * 1000)
+
+    def report(mode, timestamp, signing_key=key):
+        body = f"{timestamp}_{mode}"
+        tag = hmac.digest(signing_key, body.encode("ascii"), "sha256").hex()
+        sunshine.cursor_reports = [{"type": "file", "name": f"{body}_{tag}.state"}]
+
+    report("game", now, bytes(32))
+    assert request(port, player, auth)[1]["mode"] is None
+    report("game", now)
+    wait_for(lambda: request(port, player, auth)[1]["mode"] == "game")
+    report("desktop", now + 1)
+    wait_for(lambda: request(port, player, auth)[1]["mode"] == "desktop")
+    report("game", now)
+    time.sleep(.15)
+    assert request(port, player, auth)[1]["mode"] == "desktop"
+    assert request(port, endpoint, auth, body={"enabled": False}) == (
+        200, {"enabled": False, "mode": None})
+    assert not sunshine.apps[0]["detached"] and not sunshine.apps[0]["prep-cmd"]
+    assert all(sunshine.apps[0][key] == value for key, value in previous.items())
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=lambda path: str(Path(path).resolve()))
+    parser.add_argument("--legacy-dir", type=Path)
+    opts = parser.parse_args()
+    old_command = [sys.executable, opts.legacy_dir.resolve() / "hub.py"] if opts.legacy_dir else None
+    with tempfile.TemporaryDirectory(prefix="moonlight-compatibility-") as temp:
+        verify(opts.binary, old_command, Path(temp))
+        verify_sunshine_setup(opts.binary, Path(temp) / "initialization")

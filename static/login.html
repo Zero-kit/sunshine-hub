@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>登录 · Moonlight Hub</title>
+  <link rel="icon" type="image/png" href="/hub-logo.png">
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/login.js"></script>
+</head>
+<body class="login-page">
+  <main class="login-shell">
+    <section class="login-card" aria-labelledby="login-title">
+      <img class="brand-mark" src="/hub-logo.png" width="32" height="32" alt="">
+      <header>
+        <h1 id="login-title">登录 Moonlight Hub</h1>
+        <p>使用 Hub 账号查看主机并开始串流。</p>
+      </header>
+      <form id="login-form" method="post" action="/login">
+        <label for="hub-username">用户名</label>
+        <input id="hub-username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" required>
+        <label for="hub-password">密码</label>
+        <input id="hub-password" name="password" type="password" autocomplete="current-password" required>
+        <p id="login-message" class="form-message error" role="status"></p>
+        <button class="primary" type="submit">登录</button>
+      </form>
+    </section>
+  </main>
+</body>
+</html>

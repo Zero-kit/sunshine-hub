@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="zh-CN" class="stream notranslate" translate="no">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="google" content="notranslate">
+  <title>网页串流 · Moonlight Hub</title>
+  <link rel="icon" type="image/png" href="/hub-logo.png">
+  <link rel="stylesheet" href="/watch/hub-player.css">
+  <script src="/watch/config.js"></script>
+</head>
+<body class="stream hub-player" data-stream-page="__HUB_STREAM_PAGE__">
+  <div id="player-dismiss" hidden aria-hidden="true"></div>
+  <div id="hub-player-controls" role="region" aria-label="播放器控制">
+    <button id="player-toggle" type="button" aria-controls="player-menu" aria-expanded="false">
+      <span class="player-grip" aria-hidden="true"></span><span id="player-toggle-label">控制</span>
+    </button>
+    <div id="player-menu" hidden>
+      <div class="player-session">
+        <strong id="player-host">桌面串流</strong>
+        <span id="player-status" role="status">正在连接</span>
+      </div>
+      <div class="player-actions" role="group" aria-label="串流操作">
+        <button id="player-fullscreen" type="button" disabled><span class="player-icon icon-fullscreen" aria-hidden="true"></span><span id="player-fullscreen-label">全屏</span></button>
+        <button id="player-lock" type="button" disabled><span class="player-icon icon-pointer" aria-hidden="true"></span>游戏鼠标</button>
+        <button id="player-network" type="button" aria-controls="player-network-panel" aria-expanded="false" disabled><span class="player-icon icon-network" aria-hidden="true"></span>网络</button>
+      </div>
+      <section id="player-network-panel" hidden aria-label="网络状态">
+        <p id="player-network-wait">正在读取串流数据…</p>
+        <ul id="player-network-metrics" class="player-metrics"></ul>
+        <p id="player-network-variation" class="player-network-line" hidden><span>主机侧延迟波动</span> <strong></strong></p>
+        <p id="player-network-info" class="player-network-line" hidden></p>
+      </section>
+      <details id="player-advanced">
+        <summary>键鼠设置</summary>
+        <div class="player-preferences">
+          <label for="player-shortcuts">快捷键</label>
+          <select id="player-shortcuts">
+            <option value="auto">按被控端转换</option>
+            <option value="raw">原样发送</option>
+          </select>
+          <label for="player-mouse-mode">鼠标模式</label>
+          <select id="player-mouse-mode" disabled>
+            <option value="follow">跟随本机光标</option>
+            <option value="relative">游戏鼠标（锁定）</option>
+            <option value="localCursor">虚拟光标</option>
+            <option value="pointAndDrag">点按与拖动</option>
+          </select>
+          <label for="player-touch-mode">触控模式</label>
+          <select id="player-touch-mode" disabled>
+            <option value="touch">直接触控</option>
+            <option value="mouseRelative">触摸板</option>
+            <option value="localCursor">虚拟光标</option>
+            <option value="pointAndDrag">点按与拖动</option>
+          </select>
+        </div>
+        <div class="player-extra-actions">
+          <button id="player-keyboard" type="button" disabled>屏幕键盘</button>
+          <button id="player-send-key" type="button" disabled>发送按键</button>
+        </div>
+      </details>
+      <div class="player-menu-footer">
+        <a class="player-back" href="/">返回 Hub</a>
+      </div>
+    </div>
+  </div>
+
+  <main id="player-wait" role="region" aria-labelledby="player-message">
+    <div class="player-card">
+      <span class="player-spinner" aria-hidden="true"></span>
+      <h1 id="player-message">正在连接桌面</h1>
+      <p id="player-help">连接成功后，画面会自动出现。</p>
+      <button id="player-retry" type="button" hidden>重新连接</button>
+      <details id="player-diagnostics" hidden>
+        <summary>连接详情</summary>
+        <pre id="player-log"></pre>
+      </details>
+    </div>
+  </main>
+
+  <div id="modal-overlay" class="modal-background modal-disabled"><div id="modal-parent" class="modal-content"></div></div>
+  <div id="sidebar-root" hidden inert><div id="sidebar-parent"></div></div>
+  <div id="notification-list"></div>
+  <div id="player-mouse-feedback" hidden>
+    <span id="player-mouse-status" role="status"></span>
+    <div id="player-mouse-actions" hidden>
+      <button id="player-resume-mouse" type="button">继续控鼠</button>
+      <button id="player-desktop-mouse" type="button">桌面鼠标</button>
+    </div>
+  </div>
+  <div id="input" tabindex="0"></div>
+  <div id="root"></div>
+  <script type="module" src="/watch/hub-player.js"></script>
+  <script src="/watch/stream.js"></script>
+</body>
+</html>
