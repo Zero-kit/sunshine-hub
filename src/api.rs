@@ -177,7 +177,6 @@ async fn route(app: Arc<App>, request: Request) -> ApiResult<Response> {
         || (loopback_peer
             && app.settings.config.trust_loopback_proxy
             && header_value(headers, "x-forwarded-proto") == Some("https"));
-    let secure = https || (loopback_peer && loopback_host);
 
     if !mutate && path == "/style.css" {
         return Ok(asset(CSS, include_str!("../static/style.css")));
@@ -323,12 +322,10 @@ async fn route(app: Arc<App>, request: Request) -> ApiResult<Response> {
     // a same-origin browser POST with the unpredictable page ID in its body.
     let browser_leave = stream_leave && {
         let origin = header_value(headers, "origin");
-        let expected = format!("{}://{authority}", if https { "https" } else { "http" });
+        let from_hub = origin.is_some_and(|origin| same_hub_origin(origin, authority));
         match header_value(headers, "sec-fetch-site") {
-            Some("same-origin") => {
-                matches!(origin, None | Some("null")) || origin == Some(&expected)
-            }
-            None => origin == Some(&expected),
+            Some("same-origin") => matches!(origin, None | Some("null")) || from_hub,
+            None => from_hub,
             _ => false,
         }
     };
@@ -390,23 +387,12 @@ async fn route(app: Arc<App>, request: Request) -> ApiResult<Response> {
             "/api/stream-pages/touch" | "/api/stream-pages/leave"
         )
     {
-        if !secure {
-            return Err(missing());
-        }
         return watch::stream_page(app, discovery.ok_or_else(missing)?, request, stream_leave)
             .await;
     }
     if player_request {
         let path = path.into_owned();
-        return watch::route(
-            app,
-            discovery.ok_or_else(missing)?,
-            request,
-            &path,
-            secure,
-            lease,
-        )
-        .await;
+        return watch::route(app, discovery.ok_or_else(missing)?, request, &path, lease).await;
     }
     if path == "/api/setup" {
         return hosts::setup(app, request, discovery.is_some()).await;
@@ -474,11 +460,19 @@ fn header_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name)?.to_str().ok()
 }
 
+pub(crate) fn same_hub_origin(origin: &str, authority: &str) -> bool {
+    origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))
+        == Some(authority)
+}
+
 fn check_api_request(headers: &HeaderMap, authority: &str) -> ApiResult<()> {
     let origin_ok = headers.get(header::ORIGIN).is_none_or(|origin| {
         origin.is_empty()
-            || origin == &format!("https://{authority}")
-            || origin == &format!("http://{authority}")
+            || origin
+                .to_str()
+                .is_ok_and(|origin| same_hub_origin(origin, authority))
     });
     if header_value(headers, "x-hub-request") != Some("1")
         || header_value(headers, "sec-fetch-site") == Some("cross-site")

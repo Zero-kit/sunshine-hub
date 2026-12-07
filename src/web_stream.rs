@@ -1,6 +1,6 @@
 use crate::{
     access::SessionLease,
-    api::{ApiError, ApiResult},
+    api::{ApiError, ApiResult, same_hub_origin},
     discovery::{PublicHost, valid_id},
     pairing::Pairing,
     stream_pages::StreamPages,
@@ -408,10 +408,10 @@ pub fn browser_origin_ok(
     {
         return false;
     }
-    let origin = headers.get(header::ORIGIN);
-    let referrer_origin = |scheme: &str| format!("{scheme}://{authority}");
-    match origin {
-        Some(origin) => origin == &referrer_origin("https") || origin == &referrer_origin("http"),
+    match headers.get(header::ORIGIN) {
+        Some(origin) => origin
+            .to_str()
+            .is_ok_and(|origin| same_hub_origin(origin, authority)),
         None => !upgrade && (method == Method::GET || method == Method::HEAD),
     }
 }

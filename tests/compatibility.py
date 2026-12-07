@@ -131,12 +131,24 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 class GatewayFixture(Fixture):
+    protocol_version = "HTTP/1.1"
+
     def do_GET(self):
         route = urlsplit(self.path).path
         if route == "/watch/api/host":
             return self.respond({"host": {"unique_id": HOST_ID, "paired": "Paired"}})
         if route == "/watch/api/apps":
             return self.respond({"apps": [{"title": "Desktop", "app_id": 123}]})
+        if route == "/watch/api/host/stream/web_socket":
+            key = self.headers["Sec-WebSocket-Key"]
+            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+            self.send_response(101)
+            self.send_header("Upgrade", "websocket")
+            self.send_header("Connection", "Upgrade")
+            self.send_header("Sec-WebSocket-Accept", accept.decode())
+            self.end_headers()
+            self.close_connection = True
+            return
         self.respond({}, 404)
 
 
@@ -608,20 +620,34 @@ def verify_management(port, auth, sunshine, discovery):
 
 
 def verify_page_close(port, auth, sunshine, discovery):
+    authority = f"hub.local:{port}"
+    remote = {"Host": authority}
+    http_origin = {**remote, "Origin": f"http://{authority}"}
+    login = {"username": "hub", "password": "test-hub-password"}
+    status, headers, _ = request(port, "/api/login", body=login, headers=http_origin, raw_response=True)
+    assert status == 200
+    session = {**http_origin, "Cookie": headers["Set-Cookie"].split(";", 1)[0]}
+    socket_path = "/watch/api/host/stream/web_socket"
+    upgrade = {"Connection": "Upgrade", "Upgrade": "websocket", "Sec-WebSocket-Version": "13",
+               "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ=="}
+    assert request(port, socket_path, headers={**http_origin, **upgrade})[0] == 401
+    assert request(port, socket_path, headers={**session, **upgrade, "Origin": "http://other.invalid"})[0] == 403
+    assert request(port, socket_path, headers={**session, **upgrade}, raw_response=True)[0] == 101
+
     def launch():
-        status, headers, _ = request(port, f"/watch/desktop/{HOST_ID}", auth, raw_response=True)
+        status, headers, _ = request(port, f"/watch/desktop/{HOST_ID}", headers=session, raw_response=True)
         assert status == 303
         return headers["Location"]
 
     def open_page(location):
-        status, page = request(port, location, auth)
+        status, page = request(port, location, headers=session)
         assert status == 200
         assert b'rel="icon" type="image/png" href="/hub-logo.png"' in page
         return re.search(rb'data-stream-page="([0-9a-f]{32})"', page)[1].decode()
 
     def leave(page, connected=True, headers=None):
-        assert request(port, "/api/stream-pages/leave", auth,
-                       body={"page": page, "connected": connected}, headers=headers) == (200, {"ok": True})
+        assert request(port, "/api/stream-pages/leave", body={"page": page, "connected": connected},
+                       headers={**session, **(headers or {})}) == (200, {"ok": True})
 
     def ends_issued():
         return sum(path == "/api/apps/close" for _, path, _ in sunshine.requests)
@@ -644,9 +670,9 @@ def verify_page_close(port, auth, sunshine, discovery):
     assert "stream_cleanup" not in host_record()
     time.sleep(5.3)
     assert ends_issued() == initial and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
-    beacon = {"X-Hub-Request": "", "Sec-Fetch-Site": "same-origin", "Origin": "null"}
-    assert request(port, "/api/stream-pages/leave", auth, body={"page": refreshed, "connected": True},
-                   headers={**beacon, "Sec-Fetch-Site": "cross-site"})[0] == 403
+    beacon = {**remote, "X-Hub-Request": "", "Origin": f"http://{authority}"}
+    assert request(port, "/api/stream-pages/leave", body={"page": refreshed, "connected": True},
+                   headers={**session, **beacon, "Sec-Fetch-Site": "cross-site"})[0] == 403
     assert request(port, "/api/stream-pages/leave", body={"page": refreshed, "connected": True},
                    headers=beacon)[0] == 401
     leave(refreshed, headers=beacon)

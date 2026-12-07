@@ -42,7 +42,6 @@ pub(super) async fn route(
     discovery: Arc<Discovery>,
     request: Request,
     path: &str,
-    secure: bool,
     lease: Option<SessionLease>,
 ) -> ApiResult<Response> {
     let gateway = app
@@ -51,17 +50,15 @@ pub(super) async fn route(
         .web_stream
         .as_ref()
         .ok_or_else(missing)?;
-    if !secure
-        || !web_stream::browser_origin_ok(
-            request.headers(),
-            header_value(request.headers(), "host").unwrap_or_default(),
-            request.method(),
-            path == "/watch/api/host/stream/web_socket",
-        )
-    {
+    if !web_stream::browser_origin_ok(
+        request.headers(),
+        header_value(request.headers(), "host").unwrap_or_default(),
+        request.method(),
+        path == "/watch/api/host/stream/web_socket",
+    ) {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "请通过 Hub 本机页面或 HTTPS 打开网页串流",
+            "请从同一个 Hub 地址打开网页串流",
         ));
     }
     if request.method() == Method::GET {
