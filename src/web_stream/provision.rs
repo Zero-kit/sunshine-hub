@@ -5,8 +5,7 @@ use crate::{
     config,
     discovery::{PublicHost, valid_id},
     pairing::Pairing,
-    stream_pages::StreamPages,
-    web_stream::LaunchOptions,
+    web_stream::{LaunchOptions, StreamApp},
     wire,
 };
 use anyhow::{Result, ensure};
@@ -74,16 +73,15 @@ impl Gateway {
             .map(|(host, _)| host.clone())
     }
 
-    pub async fn desktop(
+    pub async fn select_app(
         &self,
         host: &PublicHost,
-        options: LaunchOptions,
-        pages: &StreamPages,
-    ) -> ApiResult<Response> {
+        options: &LaunchOptions,
+    ) -> ApiResult<StreamApp> {
         let id = self
             .gateway_id(&host.id)
             .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "这台主机尚未启用网页串流"))?;
-        self.config.desktop(host, id, options, pages).await
+        self.config.select_app(host, id, options).await
     }
 
     pub async fn apps(&self, host: &PublicHost) -> ApiResult<Value> {

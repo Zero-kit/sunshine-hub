@@ -5,6 +5,8 @@ hosts.json
 pairing-settings.json
 hub-access.json
 automatic-mouse.json
+web-stream-hosts.json
+web-stream-client/
 .env
 .env.*
 !.env.example

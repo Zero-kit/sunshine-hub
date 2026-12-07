@@ -1,6 +1,45 @@
 const OFFICE_KEYS = new Set(["KeyA", "KeyC", "KeyF", "KeyS", "KeyV", "KeyX", "KeyZ"]);
 const MODIFIERS = new Set(["MetaLeft", "MetaRight", "ControlLeft", "ControlRight", "ShiftLeft", "ShiftRight", "AltLeft", "AltRight"]);
 
+export function escapeInput({ tap, hold, delay = 700 }) {
+  let started = null;
+  let timer;
+  let swallowRelease = false;
+
+  function cancel() {
+    clearTimeout(timer);
+    started = null;
+  }
+
+  function handle(event, enabled) {
+    if (event.key !== "Escape") return false;
+    if (event.type === "keydown") {
+      if (event.repeat) return swallowRelease;
+      cancel();
+      swallowRelease = enabled;
+      if (enabled) {
+        started = event.timeStamp;
+        timer = setTimeout(() => {
+          started = null;
+          hold();
+        }, delay);
+      }
+      return swallowRelease;
+    }
+    if (!swallowRelease) return false;
+    swallowRelease = false;
+    const down = started;
+    cancel();
+    if (down !== null && enabled) {
+      if (event.timeStamp - down >= delay) hold();
+      else tap();
+    }
+    return true;
+  }
+
+  return { handle, cancel };
+}
+
 export function shortcutRoute(client, host) {
   if (host === "macos" && (client === "windows" || client === "linux")) return { from: "Control", to: "Meta" };
   if (client === "macos" && (host === "windows" || host === "linux")) return { from: "Meta", to: "Control" };

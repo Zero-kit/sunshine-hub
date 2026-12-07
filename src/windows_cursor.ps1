@@ -17,24 +17,40 @@ public static class HubCursor {
     [StructLayout(LayoutKind.Sequential)]
     private struct Rect { public int left, top, right, bottom; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct GuiThread {
+        public int size, flags;
+        public IntPtr active, focus, capture, menuOwner, moveSize, caret;
+        public Rect caretRect;
+    }
+
+    private const int CursorShowing = 1, CursorSuppressed = 2;
+    private const int MoveSize = 2, Menu = 4, SystemMenu = 8, PopupMenu = 16;
+
     [DllImport("user32.dll")]
     private static extern bool GetCursorInfo(ref Cursor cursor);
     [DllImport("user32.dll")]
     private static extern bool GetClipCursor(out Rect rect);
     [DllImport("user32.dll")]
-    private static extern int GetSystemMetrics(int metric);
+    private static extern bool GetGUIThreadInfo(uint threadId, ref GuiThread thread);
 
     public static string Mode() {
         var cursor = new Cursor { size = Marshal.SizeOf(typeof(Cursor)) };
+        if (!GetCursorInfo(ref cursor)) return "unknown";
+        if ((cursor.flags & CursorSuppressed) != 0) return "desktop"; // Touch or pen.
+
+        var thread = new GuiThread { size = Marshal.SizeOf(typeof(GuiThread)) };
+        if (!GetGUIThreadInfo(0, ref thread) || thread.active == IntPtr.Zero) return "unknown";
+        if ((thread.flags & (MoveSize | Menu | SystemMenu | PopupMenu)) != 0 ||
+            thread.moveSize != IntPtr.Zero) return "desktop";
+
+        if ((cursor.flags & CursorShowing) == 0 || cursor.handle == IntPtr.Zero) return "game";
+        // A visible pointer can be confined to a monitor, a window or a drag.
+        // A visible pointer pinned to a single pixel is still a view control.
         Rect clip;
-        if (!GetCursorInfo(ref cursor) || !GetClipCursor(out clip)) return "unknown";
-        if ((cursor.flags & 2) != 0) return "desktop"; // Touch or pen suppression
-        int left = GetSystemMetrics(76), top = GetSystemMetrics(77);
-        int width = GetSystemMetrics(78), height = GetSystemMetrics(79);
-        if (width <= 0 || height <= 0) return "unknown";
-        bool clipped = clip.left > left || clip.top > top ||
-            clip.right < left + width || clip.bottom < top + height;
-        return (cursor.flags & 1) == 0 || clipped ? "game" : "desktop";
+        if (thread.capture == IntPtr.Zero && GetClipCursor(out clip) &&
+            clip.right - clip.left == 1 && clip.bottom - clip.top == 1) return "game";
+        return "desktop";
     }
 }
 '@

@@ -605,7 +605,7 @@ def verify_sunshine_setup(binary, directory):
                 assert status == 303 and params["appId"] == ["456"] and "hubLaunch" not in params
                 assert (params["fps"], params["bitrate"], params["hdr"], params["dataTransport"]) == (
                     ["120"], ["25000"], ["true"], ["websocket"])
-                verify_automatic_mouse(port, auth, sunshine, directory)
+                verify_automatic_mouse(port, auth, sunshine, discovery, directory)
                 verify_management(port, auth, sunshine, discovery)
                 verify_page_close(port, auth, sunshine, discovery)
                 preferences = {"scan": False, "mdns": False, "networks": ["127.0.0.2"]}
@@ -753,11 +753,15 @@ def verify_page_close(port, auth, sunshine, discovery):
     assert ends_issued() == initial + 1 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
 
 
-def verify_automatic_mouse(port, auth, sunshine, directory):
+def verify_automatic_mouse(port, auth, sunshine, discovery, directory):
     endpoint = f"/api/hosts/{HOST_ID}/automatic-mouse"
     player = "/watch/cursor-state?hostId=1"
     assert request(port, endpoint, body={"enabled": True})[0] == 401
     previous = sunshine.apps[0].copy()
+    game = {"name": "Fixture Game", "cmd": "fixture.exe", "detached": ["old.exe"],
+            "prep-cmd": [{"do": "prepare", "undo": "restore", "elevated": False}]}
+    # Saving either entry sorts the list, so the fixture begins out of order.
+    sunshine.apps.insert(0, game.copy())
     assert request(port, endpoint, auth, body={"enabled": True}) == (
         200, {"enabled": True, "mode": None})
     saved = directory / "automatic-mouse.json"
@@ -769,6 +773,18 @@ def verify_automatic_mouse(port, auth, sunshine, directory):
     assert len(commands["detached"]) == 1
     assert request(port, endpoint, auth, body={"enabled": True})[0] == 200
     assert len(sunshine.apps[0]["detached"]) == 1
+    assert sunshine.apps[1]["detached"] == game["detached"] + [settings["start"]]
+    assert sunshine.apps[1]["prep-cmd"][0] == game["prep-cmd"][0]
+
+    # Simulate a host configured by an older Hub, where only Desktop has the worker.
+    sunshine.apps[1] = game.copy()
+    launch = f"/watch/desktop/{HOST_ID}?app=456"
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    assert request(port, launch, auth, raw_response=True)[0] == 303
+    assert sunshine.apps[1] == game
+    discovery.stream_state = b"SUNSHINE_SERVER_FREE"
+    assert request(port, launch, auth, raw_response=True)[0] == 303
+    assert sunshine.apps[1]["detached"] == game["detached"] + [settings["start"]]
 
     key = bytes(settings["key"])
     now = int(time.time() * 1000)
@@ -791,6 +807,7 @@ def verify_automatic_mouse(port, auth, sunshine, directory):
         200, {"enabled": False, "mode": None})
     assert not sunshine.apps[0]["detached"] and not sunshine.apps[0]["prep-cmd"]
     assert all(sunshine.apps[0][key] == value for key, value in previous.items())
+    assert sunshine.apps.pop() == game
 
 
 if __name__ == "__main__":

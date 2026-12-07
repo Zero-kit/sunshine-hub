@@ -23,6 +23,8 @@ struct Settings {
     key: [u8; 32],
     start: String,
     stop: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_starts: Vec<String>,
     #[serde(default)]
     installed: bool,
 }
@@ -112,6 +114,15 @@ impl AutomaticMouse {
         json!({"enabled": enabled, "mode": mode})
     }
 
+    pub fn enabled(&self, host: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .settings
+            .get(host)
+            .is_some_and(|setting| setting.installed)
+    }
+
     pub async fn poll(&self, pairing: &Pairing, host: &PublicHost) -> Value {
         let (setting, sample) = {
             let mut state = self.state.lock().unwrap();
@@ -196,22 +207,36 @@ impl AutomaticMouse {
             }
         };
 
-        let data = pairing
-            .management_call(host, Method::GET, "/api/apps", None)
-            .await?;
-        let (mut entry, index) = desktop(&data)?;
-        if update_commands(&mut entry, &setting, enabled)? {
-            entry["index"] = json!(index);
-            let result = pairing
-                .management_call(host, Method::POST, "/api/apps", Some(entry))
-                .await?;
-            if result["status"].as_bool() != Some(true) {
-                return Err(ApiError::upstream("Sunshine 未确认保存自动鼠标"));
-            }
+        if enabled && setting.upgrade_worker() {
+            self.save(&host.id, Some(setting.clone())).await?;
         }
+        sync_commands(pairing, host, &setting, enabled, None).await?;
         setting.installed = enabled;
         self.save(&host.id, enabled.then_some(setting)).await?;
         Ok(self.status(&host.id))
+    }
+
+    pub async fn prepare_app(
+        &self,
+        pairing: &Pairing,
+        host: &PublicHost,
+        title: &str,
+    ) -> ApiResult<()> {
+        let setting = self
+            .state
+            .lock()
+            .unwrap()
+            .settings
+            .get(&host.id)
+            .filter(|setting| setting.installed)
+            .cloned();
+        if let Some(mut setting) = setting {
+            if setting.upgrade_worker() {
+                self.save(&host.id, Some(setting.clone())).await?;
+            }
+            sync_commands(pairing, host, &setting, true, Some(title)).await?;
+        }
+        Ok(())
     }
 
     async fn save(&self, host: &str, setting: Option<Settings>) -> ApiResult<()> {
@@ -249,34 +274,90 @@ fn state_directory(key: &[u8; 32]) -> String {
     )
 }
 
-fn settings(key: [u8; 32]) -> Settings {
+fn start_command(key: &[u8; 32]) -> String {
     let tag = hex::encode(&key[..8]);
     let script = include_str!("windows_cursor.ps1")
         .replace("@KEY@", &STANDARD.encode(key))
         .replace("@TAG@", &tag);
+    powershell(&script)
+}
+
+fn settings(key: [u8; 32]) -> Settings {
+    let tag = hex::encode(&key[..8]);
     let stop = format!(
         "try {{ $s = [Threading.EventWaitHandle]::OpenExisting('Local\\HubCursor-{tag}'); [void]$s.Set(); $s.Dispose() }} catch {{}}"
     );
     Settings {
         key,
-        start: powershell(&script),
+        start: start_command(&key),
         stop: powershell(&stop),
+        previous_starts: Vec::new(),
         installed: false,
     }
 }
 
-fn desktop(data: &Value) -> ApiResult<(Value, usize)> {
-    data["apps"]
-        .as_array()
-        .and_then(|apps| {
-            apps.iter().enumerate().find(|(_, entry)| {
-                entry["name"]
-                    .as_str()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("desktop"))
-            })
-        })
-        .map(|(index, app)| (app.clone(), index))
-        .ok_or_else(|| ApiError::conflict("Sunshine 应用列表中找不到 Desktop"))
+impl Settings {
+    fn upgrade_worker(&mut self) -> bool {
+        let current = start_command(&self.key);
+        if self.start == current {
+            return false;
+        }
+        let previous = std::mem::replace(&mut self.start, current);
+        if !self.previous_starts.contains(&previous) {
+            self.previous_starts.push(previous);
+        }
+        true
+    }
+}
+
+async fn sync_commands(
+    pairing: &Pairing,
+    host: &PublicHost,
+    setting: &Settings,
+    enabled: bool,
+    title: Option<&str>,
+) -> ApiResult<()> {
+    let mut writes = 0;
+    let mut limit = None;
+    loop {
+        let data = pairing
+            .management_call(host, Method::GET, "/api/apps", None)
+            .await?;
+        let mut apps = data["apps"]
+            .as_array()
+            .ok_or_else(|| ApiError::upstream("Sunshine 未返回应用列表"))?
+            .clone();
+        let max_writes = *limit.get_or_insert(apps.len());
+        let mut changes = Vec::new();
+        for (index, entry) in apps.iter_mut().enumerate() {
+            if title.is_some_and(|title| entry["name"].as_str() != Some(title)) {
+                continue;
+            }
+            if update_commands(entry, setting, enabled)? {
+                entry["index"] = json!(index);
+                changes.push(entry);
+            }
+        }
+        let Some(entry) = changes.first() else {
+            return Ok(());
+        };
+        if writes >= max_writes {
+            return Err(ApiError::conflict(
+                "Sunshine 应用列表已变化，请重试自动鼠标设置",
+            ));
+        }
+        let result = pairing
+            .management_call(host, Method::POST, "/api/apps", Some((*entry).clone()))
+            .await?;
+        if result["status"].as_bool() != Some(true) {
+            return Err(ApiError::upstream("Sunshine 未确认保存自动鼠标"));
+        }
+        if changes.len() == 1 {
+            return Ok(());
+        }
+        // Sunshine sorts its applications after each save, so the indexes must be read again.
+        writes += 1;
+    }
 }
 
 fn update_commands(entry: &mut Value, setting: &Settings, enabled: bool) -> ApiResult<bool> {
@@ -284,24 +365,43 @@ fn update_commands(entry: &mut Value, setting: &Settings, enabled: bool) -> ApiR
     let start = json!(setting.start);
     let mut changed = false;
     for (field, command) in [("detached", start), ("prep-cmd", stop)] {
-        let object = entry.as_object_mut().expect("Desktop has a name field");
+        let object = entry
+            .as_object_mut()
+            .ok_or_else(|| ApiError::upstream("Sunshine 返回的应用无法编辑"))?;
         if !enabled && !object.contains_key(field) {
             continue;
         }
         let values = object.entry(field).or_insert_with(|| json!([]));
         let commands = values
             .as_array_mut()
-            .ok_or_else(|| ApiError::upstream("Sunshine Desktop 的命令格式无法识别"))?;
+            .ok_or_else(|| ApiError::upstream("Sunshine 应用的命令格式无法识别"))?;
         let len = commands.len();
         let owned = |installed: &Value| {
             if field == "prep-cmd" {
                 installed["undo"].as_str() == Some(&setting.stop)
             } else {
                 installed == &command
+                    || installed.as_str().is_some_and(|line| {
+                        setting
+                            .previous_starts
+                            .iter()
+                            .any(|previous| previous == line)
+                    })
             }
         };
         if enabled {
-            if !commands.iter().any(owned) {
+            if field == "detached" {
+                // Swap exactly our old worker, preserving any existing launch commands.
+                commands.retain(|entry| entry == &command || !owned(entry));
+                changed |= commands.len() != len;
+            }
+            if !commands.iter().any(|entry| {
+                if field == "detached" {
+                    entry == &command
+                } else {
+                    owned(entry)
+                }
+            }) {
                 commands.push(command);
             }
         } else {
@@ -310,4 +410,32 @@ fn update_commands(entry: &mut Value, setting: &Settings, enabled: bool) -> ApiR
         changed |= commands.len() != len;
     }
     Ok(changed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upgrades_only_the_saved_worker_and_can_remove_both_versions() {
+        let mut setting = settings([7; 32]);
+        let legacy = "old Hub worker";
+        setting.start = legacy.into();
+        let before = json!({
+            "name": "Example",
+            "detached": ["keep.exe", legacy],
+            "prep-cmd": [{"do": "prepare", "undo": "undo", "elevated": false}]
+        });
+        let mut app = before.clone();
+        assert!(setting.upgrade_worker());
+        assert!(!setting.upgrade_worker());
+        assert!(update_commands(&mut app, &setting, true).unwrap());
+        assert_eq!(app["detached"], json!(["keep.exe", setting.start]));
+        assert_eq!(app["prep-cmd"][0], before["prep-cmd"][0]);
+        assert!(!update_commands(&mut app, &setting, true).unwrap());
+        app["detached"].as_array_mut().unwrap().push(json!(legacy));
+        assert!(update_commands(&mut app, &setting, false).unwrap());
+        assert_eq!(app["detached"], json!(["keep.exe"]));
+        assert_eq!(app["prep-cmd"], before["prep-cmd"]);
+    }
 }

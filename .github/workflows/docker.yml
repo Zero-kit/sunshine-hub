@@ -27,6 +27,19 @@ jobs:
       - name: Run player unit tests
         run: docker run --rm -v "$PWD:/app:ro" -w /app node:24-bookworm-slim node --test tests/player-*.mjs
 
+  native-mouse:
+    name: Test macOS native mouse
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile and check native messaging
+        run: |
+          MACOSX_DEPLOYMENT_TARGET=12.0 swiftc -O -warnings-as-errors native-mouse/MouseHost.swift -o "$RUNNER_TEMP/SunshineHubMouse"
+          python3 tests/native-mouse-protocol.py "$RUNNER_TEMP/SunshineHubMouse"
+
   smoke:
     name: Build and start container
     runs-on: ubuntu-24.04
@@ -110,7 +123,7 @@ jobs:
 
   publish:
     name: Publish amd64 and arm64 to GHCR
-    needs: [test, smoke]
+    needs: [test, smoke, native-mouse]
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
     timeout-minutes: 30

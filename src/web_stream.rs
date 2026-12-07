@@ -170,6 +170,44 @@ impl LaunchOptions {
     }
 }
 
+pub struct StreamApp {
+    gateway_host: u32,
+    app_id: u32,
+    pub title: String,
+}
+
+impl StreamApp {
+    pub async fn redirect(
+        self,
+        host: &PublicHost,
+        options: LaunchOptions,
+        pages: &StreamPages,
+    ) -> ApiResult<Response> {
+        let Self {
+            gateway_host,
+            app_id,
+            title,
+        } = self;
+        let mut url = format!(
+            "{WATCH}/stream.html?hostId={gateway_host}&appId={app_id}&{}&language=zh-CN",
+            options.player_query()
+        );
+        if title.eq_ignore_ascii_case("Desktop") {
+            let launch = pages
+                .issue(&host.id, app_id)
+                .await
+                .map_err(ApiError::internal)?;
+            url.push_str(&format!("&hubLaunch={launch}"));
+        }
+        Response::builder()
+            .status(StatusCode::SEE_OTHER)
+            .header(header::LOCATION, url)
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .map_err(ApiError::internal)
+    }
+}
+
 impl StreamResolution {
     pub fn from_query(query: Option<&str>) -> ApiResult<Self> {
         let value = query_value(query, "resolution");
@@ -243,13 +281,12 @@ impl WebStreamConfig {
         SocketAddrV4::new(Ipv4Addr::LOCALHOST, self.port)
     }
 
-    async fn desktop(
+    async fn select_app(
         &self,
         host: &PublicHost,
         gateway_host: u32,
-        options: LaunchOptions,
-        pages: &StreamPages,
-    ) -> ApiResult<Response> {
+        options: &LaunchOptions,
+    ) -> ApiResult<StreamApp> {
         let apps = self.apps(host, gateway_host).await?;
         let app = apps["apps"]
             .as_array()
@@ -270,23 +307,15 @@ impl WebStreamConfig {
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
             .ok_or_else(gateway_unavailable)?;
-        let mut url = format!(
-            "{WATCH}/stream.html?hostId={gateway_host}&appId={app_id}&{}&language=zh-CN",
-            options.player_query()
-        );
-        if is_desktop(app) {
-            let launch = pages
-                .issue(&host.id, app_id)
-                .await
-                .map_err(ApiError::internal)?;
-            url.push_str(&format!("&hubLaunch={launch}"));
-        }
-        Response::builder()
-            .status(StatusCode::SEE_OTHER)
-            .header(header::LOCATION, url)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::empty())
-            .map_err(ApiError::internal)
+        let title = app["title"]
+            .as_str()
+            .ok_or_else(gateway_unavailable)?
+            .to_owned();
+        Ok(StreamApp {
+            gateway_host,
+            app_id,
+            title,
+        })
     }
 
     async fn apps(&self, host: &PublicHost, gateway_host: u32) -> ApiResult<Value> {

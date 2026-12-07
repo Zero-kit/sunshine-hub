@@ -1,6 +1,42 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { shortcutInput, shortcutRoute } from "../static/player-shortcuts.js";
+import { escapeInput, shortcutInput, shortcutRoute } from "../static/player-shortcuts.js";
+
+const escape = (type, timeStamp, repeat = false) => ({ type, key: "Escape", timeStamp, repeat });
+
+test("short Escape is forwarded once on release, and long Escape only exits local control", (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const events = [];
+  const keys = escapeInput({ tap: () => events.push("remote"), hold: () => events.push("local") });
+  assert.equal(keys.handle(escape("keydown", 0), true), true);
+  assert.deepEqual(events, []);
+  assert.equal(keys.handle(escape("keyup", 180), true), true);
+  assert.deepEqual(events, ["remote"]);
+
+  assert.equal(keys.handle(escape("keydown", 500), true), true);
+  assert.equal(keys.handle(escape("keydown", 800, true), true), true);
+  context.mock.timers.tick(700);
+  assert.deepEqual(events, ["remote", "local"]);
+  assert.equal(keys.handle(escape("keyup", 1300), false), true);
+  assert.deepEqual(events, ["remote", "local"]);
+});
+
+test("cancelling a captured Escape consumes its release and leaves windowed Esc to the browser", (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const events = [];
+  const keys = escapeInput({ tap: () => events.push("remote"), hold: () => events.push("local") });
+  assert.equal(keys.handle(escape("keydown", 0), true), true);
+  keys.cancel();
+  context.mock.timers.tick(900);
+  assert.equal(keys.handle(escape("keyup", 900), false), true);
+  assert.deepEqual(events, []);
+  assert.equal(keys.handle(escape("keydown", 1000), false), false);
+  assert.equal(keys.handle(escape("keyup", 1100), false), false);
+
+  keys.handle(escape("keydown", 1200), true);
+  assert.equal(keys.handle(escape("keyup", 2000), true), true);
+  assert.deepEqual(events, ["local"]);
+});
 
 function recorder(client, host) {
   const events = [];

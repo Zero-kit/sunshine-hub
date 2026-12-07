@@ -98,6 +98,12 @@ pub(super) async fn route(
             "/watch/hub-game-mouse.js" => {
                 return Ok(asset(JS, include_str!("../../static/player-game-mouse.js")));
             }
+            "/watch/hub-native-mouse.js" => {
+                return Ok(asset(
+                    JS,
+                    include_str!("../../static/player-native-mouse.js"),
+                ));
+            }
             "/watch/hub-network.js" => {
                 return Ok(asset(JS, include_str!("../../static/player-network.js")));
             }
@@ -143,7 +149,20 @@ pub(super) async fn route(
                 web_stream::display_sample(&app.pairing, &host).await?,
             );
         }
-        return gateway.desktop(&host, options, &app.stream_pages).await;
+        let selected = gateway.select_app(&host, &options).await?;
+        if app.automatic_mouse.enabled(&host.id) {
+            let _guard = app.management_lock.lock().await;
+            if discovery.confirmed_state(&host).await.as_deref() == Some("free") {
+                if let Err(error) = app
+                    .automatic_mouse
+                    .prepare_app(&app.pairing, &host, &selected.title)
+                    .await
+                {
+                    eprintln!("无法为网页串流准备自动鼠标：{error}");
+                }
+            }
+        }
+        return selected.redirect(&host, options, &app.stream_pages).await;
     }
     gateway.proxy(request, lease).await
 }
