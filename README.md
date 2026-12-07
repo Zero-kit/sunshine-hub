@@ -55,7 +55,7 @@ Sunshine Hub 是一个自托管的 Sunshine 主机管理面板，支持自动发
 在 Sunshine 所在局域网的 Linux 主机或 NAS 上运行。镜像发布后，将第一行替换成实际的 GHCR 镜像地址。也可以先在项目目录运行 `docker build -t sunshine-hub:local .`，再把第一行设为 `IMAGE=sunshine-hub:local`。
 
 ```sh
-IMAGE=ghcr.io/owner/sunshine-hub:main
+IMAGE=ghcr.io/owner/sunshine-hub:latest
 docker run -d --name sunshine-hub --restart unless-stopped \
   --network host -v moonlight-hub:/data "$IMAGE"
 ```
@@ -92,9 +92,9 @@ docker compose logs -f hub
 
 ### GitHub Actions 与镜像升级
 
-推送到 `main` 后，[Docker 工作流](.github/workflows/docker.yml)会运行单测和容器兼容性检查，通过后把 `linux/amd64` 和 `linux/arm64` 镜像发布到 `ghcr.io/<账号或组织>/<仓库>`，标签为 `main` 和 `sha-<提交 SHA>`。推送 `v1.0.0` 这样的 Git 标签会发布对应版本。面向 `main` 的 Pull Request 会运行同一套检查。发布使用 Actions 提供的 `GITHUB_TOKEN`。
+推送到 `main` 后，[Docker 工作流](.github/workflows/docker.yml)会运行单测和容器兼容性检查，通过后把 `linux/amd64` 和 `linux/arm64` 镜像发布到 `ghcr.io/<账号或组织>/<仓库>`。`latest` 和 `main` 指向同一次构建，`sha-<提交 SHA>` 可锁定具体提交。推送 `v1.0.0` 这样的 Git 标签会发布对应版本。面向 `main` 的 Pull Request 会运行同一套检查。发布使用 Actions 提供的 `GITHUB_TOKEN`。
 
-镜像发布后，把 `.env` 里的 `HUB_IMAGE` 改为你的 GHCR 镜像，例如 `ghcr.io/owner/sunshine-hub:main`，然后运行：
+镜像发布后，把 `.env` 里的 `HUB_IMAGE` 改为你的 GHCR 镜像，例如 `ghcr.io/owner/sunshine-hub:latest`，然后运行：
 
 ```sh
 docker compose pull
