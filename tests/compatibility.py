@@ -291,14 +291,14 @@ def verify(binary, old_command, directory):
                     assert request(port, "/") == (200, (STATIC / "setup.html").read_bytes())
                     assert not access_path.exists()
                     assert request(port, "/api/hosts")[0] == 409
-                    assert request(port, "/api/account/setup") == (200, {"code_required": False})
+                    remote = {"Host": f"hub.local:{port}", "Origin": f"http://hub.local:{port}"}
+                    assert request(port, "/api/account/setup", headers=remote) == (200, {"code_required": False})
                     credentials = {"username": "hub-fixture", "password": "wizard-fixture-only"}
                     setup = {**credentials, "confirm_password": credentials["password"]}
-                    assert request(port, "/api/account/setup", body=setup, headers={"Origin": "https://other.invalid"})[0] == 403
-                    assert request(port, "/api/account/setup", body=setup, headers={"Host": f"hub.local:{port}"})[0] == 403
-                    status, headers, _ = request(port, "/api/account/setup", body=setup, raw_response=True)
+                    assert request(port, "/api/account/setup", body=setup, headers={**remote, "Origin": "https://other.invalid"})[0] == 403
+                    status, headers, _ = request(port, "/api/account/setup", body=setup, headers=remote, raw_response=True)
                     assert status == 200 and "HttpOnly" in headers["Set-Cookie"]
-                    assert request(port, "/api/account/setup", body=setup)[0] == 401
+                    assert request(port, "/api/account/setup", body=setup, headers=remote)[0] == 401
                     assert "password" not in json.loads(access_path.read_text())
                 assert access_path.stat().st_mode & 0o777 == 0o600
                 auth = "Basic " + base64.b64encode(f'{credentials["username"]}:{credentials["password"]}'.encode()).decode()
@@ -317,9 +317,11 @@ def verify(binary, old_command, directory):
                 assert status == 200 and host["name"] == "游戏电脑", (status, host)
                 assert {"scan", "manual"} <= set(host["sources"]), host
                 login = {"username": "sunshine", "password": "fixture-password"}
-                assert request(port, SETTINGS + "/test", auth, body=login) == (200, {"ok": True, "configured": False})
+                remote = {"Host": f"hub.local:{port}", "Origin": f"http://hub.local:{port}"}
+                assert request(port, SETTINGS + "/test", auth, body=login, headers=remote) == (200, {"ok": True, "configured": False})
                 assert not settings_path.exists()
-                assert request(port, SETTINGS, auth, body=login) == (200, {"ok": True, "configured": True})
+                assert request(port, SETTINGS, body=login, headers=remote)[0] == 401
+                assert request(port, SETTINGS, auth, body=login, headers=remote) == (200, {"ok": True, "configured": True})
                 assert json.loads(settings_path.read_text())[HOST_ID]["certificate_sha256"] == first_pin
                 assert settings_path.stat().st_mode & 0o777 == 0o600
 
@@ -505,20 +507,21 @@ def verify_sunshine_setup(binary, directory):
                                                          "hosts": {HOST_ID: 1}}}))
             sunshine.context, sunshine.initialized = tls, False
             with hub([binary], env, port):
+                remote = {"Host": f"hub.local:{port}", "Origin": f"http://hub.local:{port}"}
                 assert request(port, "/api/hosts", auth, body={"address": "127.0.0.1"})[0] == 200
-                status, settings = request(port, SETTINGS, auth)
+                status, settings = request(port, SETTINGS, auth, headers=remote)
                 assert status == 200 and settings["initial_setup"] == fingerprint
                 wait_for(lambda: request(port, "/api/hosts", auth)[1]["hosts"][0].get("setup_status") == "required")
                 path = SETTINGS + "/initialize"
                 login = {"username": "sunshine", "password": "fixture-password",
                          "confirm_password": "fixture-password", "initial_setup": fingerprint}
                 assert request(port, path, body=login)[0] == 401
-                assert request(port, path, auth, body=login, headers={"Host": "hub.example.invalid"})[0] == 403
+                assert request(port, path, auth, body=login, headers={**remote, "Origin": "http://other.invalid"})[0] == 403
                 assert request(port, path, auth, body={**login, "confirm_password": "wrong"})[0] == 400
                 status, error = request(port, path, auth, body={**login, "initial_setup": "0" * 64})
                 assert status == 409 and error["code"] == "host_identity_changed"
                 assert not any(method == "POST" for method, _, _ in sunshine.requests)
-                assert request(port, path, auth, body=login) == (200, {"ok": True, "configured": True})
+                assert request(port, path, auth, body=login, headers=remote) == (200, {"ok": True, "configured": True})
                 assert sunshine.initialized
                 saved = directory / "pairing-settings.json"
                 assert json.loads(saved.read_text())[HOST_ID]["certificate_sha256"] == fingerprint
@@ -553,12 +556,12 @@ def verify_management(port, auth, sunshine, discovery):
     restart = base + "restart"
     force_restart = restart + "/force"
     end_session = base + "session/end"
-    assert request(port, apps)[0] == 401
-    assert request(port, apps, auth, headers={"Host": "hub.example.invalid"})[0] == 403
-    status, result = request(port, apps, auth)
+    remote = {"Host": f"hub.local:{port}", "Origin": f"http://hub.local:{port}"}
+    assert request(port, apps, headers=remote)[0] == 401
+    status, result = request(port, apps, auth, headers=remote)
     assert status == 200 and result["apps"] == [{"index": 0, "name": "Desktop", "command": ""}]
     change = {"action": "save", "revision": result["revision"], "index": 0, "name": "My Desktop", "command": ""}
-    assert request(port, apps, auth, body=change) == (200, {"ok": True})
+    assert request(port, apps, auth, body=change, headers=remote) == (200, {"ok": True})
     assert sunshine.apps[0]["image-path"] == "desktop.png" and sunshine.apps[0]["wait-all"] is False
     assert request(port, apps, auth, body=change)[0] == 409
     result = request(port, apps, auth)[1]

@@ -23,7 +23,6 @@ pub(super) async fn route(
     request: Request,
     id: &str,
     endpoint: &str,
-    secure: bool,
 ) -> ApiResult<Response> {
     let mutate = request.method() == Method::POST;
     let pairing = &app.pairing;
@@ -35,13 +34,12 @@ pub(super) async fn route(
     let body = match (mutate, endpoint) {
         (_, "automatic-mouse") => {
             let host = find_host()?;
-            if !secure
-                || !app
-                    .settings
-                    .config
-                    .web_stream
-                    .as_ref()
-                    .is_some_and(|gateway| gateway.available(&host.id))
+            if !app
+                .settings
+                .config
+                .web_stream
+                .as_ref()
+                .is_some_and(|gateway| gateway.available(&host.id))
             {
                 return Err(missing());
             }
@@ -69,12 +67,6 @@ pub(super) async fn route(
         }
         (false, "stream-display") => {
             let host = find_host()?;
-            if !secure {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "请通过 HTTPS 或在 Hub 本机读取 Windows 显示记录",
-                ));
-            }
             if !app
                 .settings
                 .config
@@ -96,12 +88,6 @@ pub(super) async fn route(
         }
         (_, "manage/apps" | "manage/streaming")
         | (true, "manage/restart" | "manage/restart/force" | "manage/session/end") => {
-            if !secure {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "请通过 HTTPS 或 Hub 本机管理 Sunshine",
-                ));
-            }
             let id = id.to_owned();
             let endpoint = endpoint.to_owned();
             let change =
@@ -169,14 +155,8 @@ pub(super) async fn route(
                 }
             }
         }
-        (false, "pairing-settings") => pairing.metadata(&find_host()?, secure).await,
+        (false, "pairing-settings") => pairing.metadata(&find_host()?).await,
         (true, "pairing-settings" | "pairing-settings/test" | "pairing-settings/initialize") => {
-            if !secure {
-                return Err(ApiError::new(
-                    StatusCode::FORBIDDEN,
-                    "请通过 HTTPS 或 Hub 本机打开配对设置",
-                ));
-            }
             let id = id.to_owned();
             let save = endpoint == "pairing-settings";
             let initialize = endpoint == "pairing-settings/initialize";

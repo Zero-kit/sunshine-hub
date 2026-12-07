@@ -166,13 +166,9 @@ export function bindPairingDialogs({ scheduleHosts, showFeedback }) {
       settingsForm.elements.username.value = data.username || "";
       settingsForm.elements.password.required = !data.configured;
       settingsForm.elements.password.placeholder = data.configured ? "留空沿用已保存密码" : "";
-      if (!data.editable || !window.isSecureContext) {
-        updateMessage(settingsForm, "请通过 HTTPS 或 Hub 本机打开配对设置。", "error");
-      } else {
-        setInitialSetup(session, data.initial_setup);
-        settingsFields.disabled = false;
-        updateMessage(settingsForm, "");
-      }
+      setInitialSetup(session, data.initial_setup);
+      settingsFields.disabled = false;
+      updateMessage(settingsForm, "");
     } catch (error) {
       if (settingsDialog.open && editingSettings === session) updateMessage(settingsForm, error.message, "error");
     }

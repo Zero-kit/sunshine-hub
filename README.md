@@ -60,9 +60,9 @@ docker run -d --name sunshine-hub --restart unless-stopped \
   --network host -v moonlight-hub:/data "$IMAGE"
 ```
 
-1. 在可信局域网打开 `http://部署机IP:8080`。在首次设置页创建 Hub 账号。远程首次设置需要输入 `docker logs sunshine-hub` 显示的验证码，本机通过 `localhost` 打开时可直接创建。
+1. 在可信局域网打开 `http://部署机IP:8080`。在首次设置页输入用户名、密码并确认，即可创建 Hub 账号。
 2. 首次设置默认自动识别部署机的局域网。点「保存并发现主机」后，Hub 开始用 mDNS 和扫描发现 Sunshine。通过路由访问的其他网段可以手动补充。
-3. 在主机卡片复制地址并配置配对。网页提交 Sunshine 管理密码的访问方式见[配对设置](#在网页配置)。
+3. 在主机卡片复制地址，按[配对设置](#在网页配置)连接 Sunshine 管理账号。
 
 组网由你现有的网络负责。命名卷 `moonlight-hub` 保存首次设置、Hub 登录信息、主机记录和配对设置。从 Python 版升级到 Rust 版时，用同一个卷重建容器即可继续使用原配置、登录信息、主机别名和配对设置。使用 Compose 的部署继续挂载原来的 `data/` 目录。若 `8080` 已占用，可在首次启动时用 `-e HUB_SETUP_PORT=其他端口` 指定端口。
 
@@ -118,7 +118,7 @@ cargo run --locked --release -- --config hub.json
 
 浏览器登录有效期为 8 小时，退出登录会立即撤销该浏览器的会话。脚本可以继续使用 HTTP Basic Auth 和原有的 `X-Hub-Request: 1` 请求头。
 
-要从其他设备访问，将 `bind` 改为这些设备可达的 Hub IPv4 地址。跨设备访问时推荐使用 HTTPS，可配置 Hub 自己的证书，也可在 Hub 前接 HTTPS 反向代理。使用同机反向代理时，让 Hub 监听 `127.0.0.1`，启用 `trust_loopback_proxy`，并让代理保留原始 Host 和 Authorization，覆盖 `X-Forwarded-Proto` 为 `https`。
+要从其他设备访问，将 `bind` 改为这些设备可达的 Hub IPv4 地址。局域网可直接用 HTTP。需要加密浏览器与 Hub 之间的连接时，可配置 Hub 自己的证书，也可在 Hub 前接 HTTPS 反向代理。使用同机反向代理时，让 Hub 监听 `127.0.0.1`，启用 `trust_loopback_proxy`，并让代理保留原始 Host 和 Authorization，覆盖 `X-Forwarded-Proto` 为 `https`。
 
 ```json
 "tls": {"cert": "hub-fullchain.pem", "key": "hub-key.pem"}
@@ -151,8 +151,6 @@ Hub 使用 Sunshine 支持待配对列表和 `pairing_id` 的 PIN API，对照�
 2. 如果 Sunshine 正在等待首次设置，Hub 会显示「初始化 Sunshine」。填写要创建的账号、密码和确认密码，点「创建账号并启用配对」。如果已有账号，输入现有管理凭据后点「验证并保存」，也可以先测试连接。验证成功后 Hub 会保存凭据并记住主机身份。
 3. 已有配置时，密码留空可沿用原密码。若 Hub 提示主机身份变更，先确认连接的是自己的 Sunshine，再在「配对设置」测试连接，勾选「重新确认这台主机」，输入管理密码并保存。
 
-网页提交管理密码需要 Hub 本机的回环页面或 HTTPS。如果 HTTPS 由同机反向代理终止，请让 Hub 监听 `127.0.0.1`，将 `trust_loopback_proxy` 设为 `true`，并让代理保留原始 Host 和 Authorization、覆盖 `X-Forwarded-Proto` 为 `https`。这样远程浏览器能通过 HTTPS 配置配对。
-
 网页保存的管理凭据由 Hub 写入配置目录的 `pairing-settings.json`，权限为 `0600`。文件中包含可供 Hub 调用 Sunshine 的密码，请限制访问及备份权限。已保存密码不会回传给浏览器，测试连接也不会写入密码。
 
 「PIN 配对」弹窗可以先打开，待配对请求出现后会自动显示。PIN 只在当次请求中传递。
@@ -164,7 +162,7 @@ Hub 使用 Sunshine 支持待配对列表和 `pairing_id` 的 PIN API，对照�
 - **应用列表**可新增、重命名、修改启动命令和删除应用。路径和参数按 Sunshine 主机的系统填写，留空可添加桌面项。
 - **串流设置**提供自动鼠标开关。「高级设置」可修改最高码率和 HEVC、AV1 支持模式，保存后重启 Sunshine 生效。「会话管理」提供结束会话和重启操作，普通重启会先检查主机是否空闲。
 
-管理入口需要 HTTPS 或在 Hub 本机访问，与网页配对设置使用同一个管理账号。
+管理入口与网页配对设置使用同一个 Sunshine 管理账号。
 
 ## 网页串流（原生运行）
 

@@ -166,7 +166,6 @@ impl Settings {
             self.access_file(),
             managed,
             env_password().map(|password| (username, password)),
-            self.config.bind != Ipv4Addr::LOCALHOST || self.config.trust_loopback_proxy,
         )
     }
 }

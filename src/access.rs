@@ -30,7 +30,6 @@ struct State {
 
 pub struct Access {
     path: PathBuf,
-    setup_code: Option<String>,
     state: Mutex<State>,
 }
 
@@ -165,7 +164,6 @@ impl Access {
         path: PathBuf,
         managed: bool,
         legacy: Option<(String, String)>,
-        remote: bool,
     ) -> anyhow::Result<Option<Self>> {
         if !managed && legacy.is_none() {
             return Ok(None);
@@ -196,18 +194,8 @@ impl Access {
                 ensure!(!password.is_empty(), "Hub 登录密码无效");
             }
         }
-        let setup_code = if remote && account.is_none() {
-            let mut bytes = [0; 12];
-            getrandom::fill(&mut bytes).map_err(|error| anyhow::anyhow!("{error}"))?;
-            let code = URL_SAFE_NO_PAD.encode(bytes);
-            eprintln!("Hub 首次设置验证码：{code}");
-            Some(code)
-        } else {
-            None
-        };
         Ok(Some(Self {
             path,
-            setup_code,
             state: Mutex::new(State {
                 account,
                 ..State::default()
@@ -217,14 +205,6 @@ impl Access {
 
     pub fn pending(&self) -> bool {
         self.state.lock().unwrap().account.is_none()
-    }
-
-    pub fn permits_setup(&self, local: bool, code: &str) -> bool {
-        local
-            || self
-                .setup_code
-                .as_deref()
-                .is_some_and(|expected| bool::from(expected.as_bytes().ct_eq(code.as_bytes())))
     }
 
     pub fn initialize(&self, username: String, password: &str) -> anyhow::Result<bool> {

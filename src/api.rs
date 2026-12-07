@@ -202,19 +202,12 @@ async fn route(app: Arc<App>, request: Request) -> ApiResult<Response> {
             (false, "/login") => redirect("/"),
             (_, "/api/account/setup") => {
                 check_api_request(headers, authority)?;
-                let local = loopback_peer && loopback_host;
                 if !mutate {
-                    return Ok(ok(json!({"code_required": !local})));
+                    return Ok(ok(json!({"code_required": false})));
                 }
                 let headers = headers.clone();
                 let authority = authority.to_owned();
                 let body = json_body(request).await?;
-                if !access.permits_setup(local, body["code"].as_str().unwrap_or_default()) {
-                    return Err(ApiError::new(
-                        StatusCode::FORBIDDEN,
-                        "请输入正确的首次设置验证码",
-                    ));
-                }
                 let username = account_username(&body)?;
                 let password = new_password(&body)?;
                 let result = tokio::task::block_in_place(|| {
@@ -449,7 +442,7 @@ async fn route(app: Arc<App>, request: Request) -> ApiResult<Response> {
         }
     }
     let path = path.into_owned();
-    hosts::route(app, discovery, request, &path, secure).await
+    hosts::route(app, discovery, request, &path).await
 }
 
 fn account_username(body: &Value) -> ApiResult<&str> {

@@ -72,7 +72,7 @@ jobs:
         run: |
           start() {
             docker run --detach --name moonlight-first-run --network host \
-              --env HUB_SETUP_BIND=127.0.0.1 --mount source=moonlight-first-run,target=/data \
+              --mount source=moonlight-first-run,target=/data \
               sunshine-hub:local >/dev/null
             curl --fail --silent --show-error --retry 15 --retry-connrefused --retry-delay 1 \
               http://127.0.0.1:8080/healthz >/dev/null
@@ -87,6 +87,7 @@ jobs:
           access=hub-fixture:fixture-only
           curl --fail --silent --show-error "$url/" | grep '首次设置'
           curl --fail --silent --show-error --header 'X-Hub-Request: 1' \
+            --header 'Host: hub.local:8080' --header 'Origin: http://hub.local:8080' \
             --header 'Content-Type: application/json' \
             --data '{"username":"hub-fixture","password":"fixture-only","confirm_password":"fixture-only"}' \
             "$url/api/account/setup"

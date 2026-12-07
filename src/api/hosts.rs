@@ -41,7 +41,6 @@ pub(super) async fn route(
     discovery: Arc<Discovery>,
     request: Request,
     path: &str,
-    secure: bool,
 ) -> ApiResult<Response> {
     let mutate = request.method() == Method::POST;
     match (mutate, path) {
@@ -187,7 +186,7 @@ pub(super) async fn route(
             .map_err(ApiError::internal)??;
             json!({"ok": true})
         }
-        _ => return sunshine::route(app, discovery, request, id, endpoint, secure).await,
+        _ => return sunshine::route(app, discovery, request, id, endpoint).await,
     };
     Ok(ok(body))
 }

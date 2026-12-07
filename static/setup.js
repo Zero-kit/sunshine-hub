@@ -120,10 +120,6 @@ async function start() {
       return;
     }
     if (!response.ok) throw new Error("暂时无法读取首次设置状态，请刷新页面后重试。");
-    const { code_required } = await response.json();
-    document.getElementById("setup-code").hidden = !code_required;
-    account.elements.code.disabled = !code_required;
-    account.elements.code.required = code_required;
     account.hidden = false;
   } catch (error) {
     document.getElementById("setup-intro").textContent = error.message;

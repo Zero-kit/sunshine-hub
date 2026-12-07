@@ -178,16 +178,14 @@ impl Pairing {
         .map_err(ApiError::internal)?
     }
 
-    pub async fn metadata(&self, host: &PublicHost, editable: bool) -> Value {
+    pub async fn metadata(&self, host: &PublicHost) -> Value {
         let target = self.target(host);
-        let mut result = json!({"configured": target.is_some(), "editable": editable});
-        if editable {
-            if let Some(target) = target {
-                result["username"] = json!(target.username);
-            } else if host.online {
-                if let Ok(InitialStatus::Required(pin)) = self.setup_identity(host).await {
-                    result["initial_setup"] = json!(pin);
-                }
+        let mut result = json!({"configured": target.is_some(), "editable": true});
+        if let Some(target) = target {
+            result["username"] = json!(target.username);
+        } else if host.online {
+            if let Ok(InitialStatus::Required(pin)) = self.setup_identity(host).await {
+                result["initial_setup"] = json!(pin);
             }
         }
         result
