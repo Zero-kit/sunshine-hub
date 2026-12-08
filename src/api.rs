@@ -195,18 +195,27 @@ async fn route(app: Arc<App>, request: Request) -> ApiResult<Response> {
     }
     let headers = request.headers();
     let authority = header_value(headers, "host").unwrap_or_default();
-    let loopback_host = matches!(authority.split(':').next(), Some("localhost" | "127.0.0.1"));
+    let loopback_host = authority
+        .parse::<hyper::http::uri::Authority>()
+        .is_ok_and(|authority| {
+            let host = authority.host();
+            host.eq_ignore_ascii_case("localhost")
+                || host
+                    .trim_matches(['[', ']'])
+                    .parse::<IpAddr>()
+                    .is_ok_and(|ip| ip.to_canonical().is_loopback())
+        });
     if app.access.is_none() && !loopback_host {
         return Err(ApiError::new(
             StatusCode::FORBIDDEN,
-            "本地模式仅接受 localhost 或 127.0.0.1",
+            "本地模式仅接受 localhost 或回环地址",
         ));
     }
     let peer = request
         .extensions()
         .get::<SocketAddr>()
         .map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |peer| peer.ip());
-    let loopback_peer = peer == IpAddr::V4(Ipv4Addr::LOCALHOST);
+    let loopback_peer = peer.to_canonical().is_loopback();
     let https = app.tls
         || (loopback_peer
             && app.settings.config.trust_loopback_proxy

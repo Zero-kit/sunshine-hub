@@ -5,12 +5,12 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use futures_util::{StreamExt, stream};
 use http_body_util::Full;
-use ipnet::Ipv4Net;
+use ipnet::{Ipv4Net, Ipv6Net};
 use mdns_sd::{IfKind, ServiceDaemon, ServiceEvent};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
     sync::{
         Arc, Mutex, RwLock,
@@ -34,7 +34,7 @@ const PROBES: usize = 24;
 struct Info {
     id: String,
     hostname: String,
-    ip: Ipv4Addr,
+    ip: IpAddr,
     http_port: u16,
     web_ui_port: u16,
     gamestream_https_port: u16,
@@ -78,7 +78,7 @@ struct Host {
 pub struct PublicHost {
     pub id: String,
     pub hostname: String,
-    pub ip: Ipv4Addr,
+    pub ip: IpAddr,
     name: String,
     alias: String,
     lan_address: String,
@@ -97,10 +97,11 @@ pub struct PublicHost {
 
 pub struct Discovery {
     networks: RwLock<NetworkSettings>,
+    ipv6_networks: Vec<Ipv6Net>,
     mappings: Vec<(Ipv4Net, Ipv4Net)>,
     hosts: Mutex<BTreeMap<String, Host>>,
     path: PathBuf,
-    interfaces: Option<Vec<Ipv4Addr>>,
+    interfaces: Option<Vec<IpAddr>>,
     mdns: Mutex<Mdns>,
     auto_scan: AtomicBool,
     scanning: AtomicBool,
@@ -272,7 +273,7 @@ fn now() -> u64 {
         .as_secs()
 }
 
-fn parse_serverinfo(data: &[u8], endpoint: SocketAddrV4) -> Option<Info> {
+fn parse_serverinfo(data: &[u8], endpoint: SocketAddr) -> Option<Info> {
     let xml = if data.starts_with(&[0xff, 0xfe]) || data.starts_with(&[0xfe, 0xff]) {
         let little_endian = data[0] == 0xff;
         let words = data[2..].chunks_exact(2);
@@ -323,7 +324,7 @@ fn parse_serverinfo(data: &[u8], endpoint: SocketAddrV4) -> Option<Info> {
         return None;
     }
     let hostname = field("hostname").trim();
-    let ip = *endpoint.ip();
+    let ip = endpoint.ip();
     let port = endpoint.port();
     let https = field("HttpsPort");
     let game = field("currentgame");
@@ -361,7 +362,10 @@ impl Discovery {
             .map(|net| network(net, true))
             .collect::<Result<_>>()?;
         ensure!(
-            valid_networks(&networks) || (config.auto_networks && networks.is_empty()),
+            valid_networks(&networks)
+                || (networks.is_empty()
+                    && (config.auto_networks
+                        || (!config.scan && !config.ipv6_networks.is_empty()))),
             "networks 必须包含至少一个 IPv4 网段，总地址数上限为 4096"
         );
         let mut mappings = Vec::new();
@@ -386,6 +390,7 @@ impl Discovery {
                 networks,
                 config.scan_interface.clone(),
             )),
+            ipv6_networks: config.ipv6_networks.clone(),
             mappings,
             hosts: Mutex::new(hosts),
             path,
@@ -401,17 +406,30 @@ impl Discovery {
         })
     }
 
-    fn allowed(&self, address: Ipv4Addr) -> bool {
-        self.networks
-            .read()
-            .unwrap()
-            .effective
-            .iter()
-            .any(|net| net.contains(&address))
+    fn allowed(&self, address: IpAddr) -> bool {
+        match address.to_canonical() {
+            IpAddr::V4(address) => self
+                .networks
+                .read()
+                .unwrap()
+                .effective
+                .iter()
+                .any(|net| net.contains(&address)),
+            IpAddr::V6(address) => {
+                !address.is_unicast_link_local()
+                    && !address.is_multicast()
+                    && !address.is_unspecified()
+                    && self.ipv6_networks.iter().any(|net| net.contains(&address))
+            }
+        }
     }
 
-    fn can_probe(&self, address: Ipv4Addr, manual: bool) -> bool {
-        (manual && address.is_private()) || self.allowed(address)
+    fn can_probe(&self, address: IpAddr, manual: bool) -> bool {
+        let private = match address.to_canonical() {
+            IpAddr::V4(address) => address.is_private(),
+            IpAddr::V6(address) => address.is_unique_local(),
+        };
+        (manual && private) || self.allowed(address)
     }
 
     pub fn covers_mappings(&self, networks: &[Ipv4Net]) -> bool {
@@ -422,22 +440,26 @@ impl Discovery {
 
     fn present(&self, host: &Host) -> PublicHost {
         let ip = host.info.ip;
-        let address = self
-            .mappings
-            .iter()
-            .find(|(net, _)| net.contains(&ip))
-            .map(|(from, to)| {
-                Ipv4Addr::from(
-                    u32::from(to.network()) + (u32::from(ip) - u32::from(from.network())),
-                )
-            })
-            .unwrap_or(ip);
+        let address = match ip {
+            IpAddr::V4(address) => self
+                .mappings
+                .iter()
+                .find(|(net, _)| net.contains(&address))
+                .map(|(from, to)| {
+                    Ipv4Addr::from(
+                        u32::from(to.network()) + (u32::from(address) - u32::from(from.network())),
+                    )
+                    .into()
+                })
+                .unwrap_or(ip),
+            IpAddr::V6(_) => ip,
+        };
         let port = host.info.http_port;
-        let format_address = |ip| {
+        let format_address = |ip: IpAddr| {
             if port == DEFAULT_PORT {
-                format!("{ip}")
+                ip.to_string()
             } else {
-                format!("{ip}:{port}")
+                SocketAddr::new(ip, port).to_string()
             }
         };
         let alias = host
@@ -494,7 +516,7 @@ impl Discovery {
         if !host.online {
             return None;
         }
-        let endpoint = SocketAddrV4::new(host.ip, host.http_port);
+        let endpoint = SocketAddr::new(host.ip, host.http_port);
         self.probe(endpoint, host.manual)
             .await
             .filter(|info| info.id == host.id)
@@ -512,7 +534,7 @@ impl Discovery {
     }
 
     pub async fn refresh_host(self: &Arc<Self>, host: &PublicHost) -> Option<String> {
-        let endpoint = SocketAddrV4::new(host.ip, host.http_port);
+        let endpoint = SocketAddr::new(host.ip, host.http_port);
         self.check(endpoint, host.manual.then_some("manual"), Some(&host.id))
             .await
             .map(|host| host.state)
@@ -645,28 +667,22 @@ impl Discovery {
         .await?
     }
 
-    async fn resolve_manual(&self, name: &str, port: u16) -> Vec<SocketAddrV4> {
+    async fn resolve_manual(&self, name: &str, port: u16) -> Vec<SocketAddr> {
         let mut seen = HashSet::new();
         let Ok(Ok(addresses)) = timeout(Duration::from_secs(3), lookup_host((name, port))).await
         else {
             return Vec::new();
         };
         addresses
-            .filter_map(|address| match address {
-                SocketAddr::V4(address)
-                    if self.can_probe(*address.ip(), true) && seen.insert(address) =>
-                {
-                    Some(address)
-                }
-                _ => None,
-            })
+            .map(|address| SocketAddr::new(address.ip().to_canonical(), port))
+            .filter(|address| self.can_probe(address.ip(), true) && seen.insert(*address))
             .take(8)
             .collect()
     }
 
-    async fn probe(&self, endpoint: SocketAddrV4, manual: bool) -> Option<Info> {
+    async fn probe(&self, endpoint: SocketAddr, manual: bool) -> Option<Info> {
         let _permit = self.probes.acquire().await.ok()?;
-        if !self.can_probe(*endpoint.ip(), manual) || !valid_port(endpoint.port()) {
+        if !self.can_probe(endpoint.ip(), manual) || !valid_port(endpoint.port()) {
             return None;
         }
         let socket = timeout(Duration::from_millis(200), TcpStream::connect(endpoint))
@@ -712,7 +728,7 @@ impl Discovery {
 
     async fn check(
         self: &Arc<Self>,
-        endpoint: SocketAddrV4,
+        endpoint: SocketAddr,
         source: Option<&'static str>,
         expected: Option<&str>,
     ) -> Option<PublicHost> {
@@ -733,7 +749,7 @@ impl Discovery {
         let hosts: Vec<_> = self.hosts.lock().unwrap().values().cloned().collect();
         stream::iter(hosts)
             .for_each_concurrent(PROBES, |host| async move {
-                let endpoint = SocketAddrV4::new(host.info.ip, host.info.http_port);
+                let endpoint = SocketAddr::new(host.info.ip, host.info.http_port);
                 let manual = match &host.manual {
                     Some(manual) => self.resolve_manual(&manual.address, manual.port).await,
                     None => Vec::new(),
@@ -765,8 +781,11 @@ impl Discovery {
             let addresses: BTreeSet<_> = networks.iter().flat_map(|net| net.hosts()).collect();
             stream::iter(addresses)
                 .for_each_concurrent(PROBES, |ip| {
-                    let probe =
-                        discovery.check(SocketAddrV4::new(ip, DEFAULT_PORT), Some("scan"), None);
+                    let probe = discovery.check(
+                        SocketAddr::new(ip.into(), DEFAULT_PORT),
+                        Some("scan"),
+                        None,
+                    );
                     async move {
                         probe.await;
                     }
@@ -895,10 +914,11 @@ impl Discovery {
                 Some(interfaces) if !interfaces.is_empty() => {
                     daemon.disable_interface(IfKind::All)?;
                     for ip in interfaces {
-                        daemon.enable_interface(IfKind::Addr(IpAddr::V4(*ip)))?;
+                        daemon.enable_interface(IfKind::Addr(*ip))?;
                     }
                 }
-                _ => daemon.disable_interface(IfKind::IPv6)?,
+                _ if self.ipv6_networks.is_empty() => daemon.disable_interface(IfKind::IPv6)?,
+                _ => {}
             }
             daemon.browse(SERVICE)
         })();
@@ -915,15 +935,24 @@ impl Discovery {
             while let Ok(event) = receiver.recv_async().await {
                 match event {
                     ServiceEvent::ServiceResolved(service) if valid_port(service.get_port()) => {
-                        let address = service
-                            .get_addresses_v4()
-                            .into_iter()
+                        let mut addresses: Vec<_> = service
+                            .get_addresses()
+                            .iter()
+                            .map(|address| address.to_ip_addr().to_canonical())
                             .filter(|ip| discovery.allowed(*ip))
-                            .min();
-                        if let Some(ip) = address {
-                            let endpoint = SocketAddrV4::new(ip, service.get_port());
-                            endpoints.insert(service.get_fullname().to_owned(), endpoint);
-                            discovery.check(endpoint, Some("mdns"), None).await;
+                            .collect();
+                        addresses.sort_unstable();
+                        addresses.dedup();
+                        for ip in addresses {
+                            let endpoint = SocketAddr::new(ip, service.get_port());
+                            if discovery
+                                .check(endpoint, Some("mdns"), None)
+                                .await
+                                .is_some()
+                            {
+                                endpoints.insert(service.get_fullname().to_owned(), endpoint);
+                                break;
+                            }
                         }
                     }
                     ServiceEvent::ServiceRemoved(_, name) => {

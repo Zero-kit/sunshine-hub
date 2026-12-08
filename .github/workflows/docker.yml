@@ -30,7 +30,7 @@ jobs:
   smoke:
     name: Build and start container
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -59,6 +59,8 @@ jobs:
           curl --fail --silent --show-error --user hub-fixture:fixture-only http://127.0.0.1:18080/ --output /dev/null
           curl --fail --silent --show-error --retry 5 --retry-all-errors --retry-delay 1 \
             --user hub-fixture:fixture-only http://127.0.0.1:18080/watch/api/role | jq -e '. != null'
+          curl --fail --silent --show-error --user hub-fixture:fixture-only \
+            http://127.0.0.1:18080/watch/stream.js --output /dev/null
           curl --fail --silent --show-error http://127.0.0.1:18080/hub-logo.png --output "$RUNNER_TEMP/hub-logo.png"
           cmp static/hub-logo.png "$RUNNER_TEMP/hub-logo.png"
           curl --fail --silent --show-error --user hub-fixture:fixture-only --header 'X-Hub-Request: 1' \
@@ -113,7 +115,7 @@ jobs:
     needs: [test, smoke]
     if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     concurrency:
       group: ghcr-${{ github.ref }}
       cancel-in-progress: true

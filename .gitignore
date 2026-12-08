@@ -1,4 +1,10 @@
 /target/
+/vendor/**/target/
+/vendor/**/node_modules/
+/vendor/**/dist/
+/vendor/moonlight-web-stream/rust_modules/
+/vendor/moonlight-web-stream/web/uniffi/
+/vendor/moonlight-web-stream/web/api_bindings.ts
 __pycache__/
 hub.json
 hosts.json

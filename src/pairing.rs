@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashMap},
     env,
-    net::SocketAddrV4,
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -63,13 +63,13 @@ fn is_hex(s: &str, length: usize) -> bool {
 }
 
 struct Check {
-    endpoint: SocketAddrV4,
+    endpoint: SocketAddr,
     time: Instant,
     error: Option<String>,
 }
 
 struct SetupCheck {
-    endpoint: SocketAddrV4,
+    endpoint: SocketAddr,
     time: Instant,
     status: &'static str,
 }
@@ -380,7 +380,7 @@ impl Pairing {
         Self::probe_setup(endpoint(host)).await
     }
 
-    async fn probe_setup(address: SocketAddrV4) -> ApiResult<InitialStatus> {
+    async fn probe_setup(address: SocketAddr) -> ApiResult<InitialStatus> {
         let (stream, received) = connect_management(address, false).await?;
         let request = wire::request(address, "/api/pin")
             .body(Full::default())
@@ -687,7 +687,7 @@ impl Pairing {
 }
 
 async fn connect_management(
-    address: SocketAddrV4,
+    address: SocketAddr,
     posting: bool,
 ) -> ApiResult<(TlsStream<TcpStream>, String)> {
     timeout(MANAGEMENT_TIMEOUT, wire::connect_tls(address))
@@ -730,8 +730,8 @@ fn display_value(value: &Value) -> String {
     value.chars().take(128).collect()
 }
 
-fn endpoint(host: &PublicHost) -> SocketAddrV4 {
-    SocketAddrV4::new(host.ip, host.web_ui_port)
+fn endpoint(host: &PublicHost) -> SocketAddr {
+    SocketAddr::new(host.ip, host.web_ui_port)
 }
 
 fn timeout_error(posting: bool) -> ApiError {

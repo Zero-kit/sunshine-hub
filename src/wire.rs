@@ -12,7 +12,7 @@ use rustls::{
 };
 use sha2::{Digest, Sha256};
 use std::{
-    net::SocketAddrV4,
+    net::SocketAddr,
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -73,7 +73,7 @@ impl ServerCertVerifier for PeerIdentity {
     }
 }
 
-pub async fn connect_tls(address: SocketAddrV4) -> Result<(TlsStream<TcpStream>, String)> {
+pub async fn connect_tls(address: SocketAddr) -> Result<(TlsStream<TcpStream>, String)> {
     static CONNECTOR: OnceLock<TlsConnector> = OnceLock::new();
     let connector = CONNECTOR.get_or_init(|| {
         let builder = ClientConfig::builder();
@@ -86,7 +86,7 @@ pub async fn connect_tls(address: SocketAddrV4) -> Result<(TlsStream<TcpStream>,
         TlsConnector::from(Arc::new(config))
     });
     let tcp = TcpStream::connect(address).await?;
-    let name = ServerName::IpAddress((*address.ip()).into());
+    let name = ServerName::IpAddress(address.ip().into());
     let stream = connector.connect(name, tcp).await.context("TLS 握手失败")?;
     let certificate = stream
         .get_ref()
@@ -98,10 +98,10 @@ pub async fn connect_tls(address: SocketAddrV4) -> Result<(TlsStream<TcpStream>,
     Ok((stream, fingerprint))
 }
 
-pub fn request(address: SocketAddrV4, path: &str) -> hyper::http::request::Builder {
+pub fn request(address: impl Into<SocketAddr>, path: &str) -> hyper::http::request::Builder {
     Request::builder()
         .uri(path)
-        .header(header::HOST, address.to_string())
+        .header(header::HOST, address.into().to_string())
         .header(header::CONNECTION, "close")
 }
 

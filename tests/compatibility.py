@@ -268,15 +268,16 @@ def background(server):
             thread.join(timeout=5)
 
 
-def request(port, path, auth=None, *, body=None, method=None, headers=None, tls=False, raw_response=False, timeout=5):
+def request(port, path, auth=None, *, body=None, method=None, headers=None, tls=False,
+            raw_response=False, timeout=5, address="127.0.0.1"):
     headers = {"X-Hub-Request": "1", **(headers or {})}
     if auth is not None:
         headers["Authorization"] = auth
     if body is not None:
         headers["Content-Type"] = "application/json"
-    client = (http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout,
+    client = (http.client.HTTPSConnection(address, port, timeout=timeout,
                                           context=ssl._create_unverified_context())
-              if tls else http.client.HTTPConnection("127.0.0.1", port, timeout=timeout))
+              if tls else http.client.HTTPConnection(address, port, timeout=timeout))
     with contextlib.closing(client):
         client.request(method or ("POST" if body is not None else "GET"), path,
                        json.dumps(body) if body is not None else None, headers)
@@ -303,10 +304,10 @@ def wait_for(check, process=None, wait_seconds=5):
 
 
 @contextlib.contextmanager
-def hub(command, env, port, *, tls=False, check_binary=None):
+def hub(command, env, port, *, tls=False, check_binary=None, address="127.0.0.1"):
     process = subprocess.Popen(command, env=env)
     try:
-        wait_for(lambda: request(port, "/healthz", tls=tls) == (200, {"status": "ok"}), process)
+        wait_for(lambda: request(port, "/healthz", tls=tls, address=address) == (200, {"status": "ok"}), process)
         if check_binary:
             subprocess.run([check_binary, "--healthcheck"], env=env, check=True)
         yield process
@@ -971,6 +972,47 @@ def verify_automatic_mouse(port, auth, sunshine, discovery, directory):
     assert sunshine.apps.pop() == game
 
 
+def verify_ipv6(binary, directory):
+    class DiscoveryV6(ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+
+    class SunshineV6(SunshineTLS):
+        address_family = socket.AF_INET6
+
+    directory.mkdir()
+    ssl_context, _ = certificate(directory, "sunshine")
+    config = directory / "hub.json"
+    with socket.socket(socket.AF_INET6) as sock:
+        sock.bind(("::1", 0))
+        port = sock.getsockname()[1]
+    config.write_text(json.dumps({"bind": "::1", "port": port, "networks": [],
+                                  "ipv6_networks": ["::1/128"], "scan": False, "mdns": False}))
+    env = {name: value for name, value in os.environ.items() if not name.startswith("HUB_")}
+    env["HUB_CONFIG"] = str(config)
+    origin = {"Origin": f"http://[::1]:{port}"}
+
+    def send(path, **kwargs):
+        return request(port, path, address="::1", headers=origin, **kwargs)
+
+    with (background(DiscoveryV6(("::1", 48989), Fixture)) as discovery,
+          background(SunshineV6(("::1", 48990), Fixture)) as sunshine):
+        sunshine.context = ssl_context
+        with hub([binary], env, port, address="::1", check_binary=binary):
+            assert send("/")[0] == 200
+            status, host = send("/api/hosts", body={"address": "[::1]", "port": discovery.server_port})
+            assert status == 200 and host["ip"] == "::1", (status, host)
+            assert host["connect_address"] == "[::1]:48989"
+            assert host["web_ui_port"] == sunshine.server_port
+            login = {"username": "sunshine", "password": "fixture-password"}
+            assert send(SETTINGS, body=login) == (200, {"ok": True, "configured": True})
+            status, pairings = send(PAIR_PATH)
+            assert status == 200 and pairings["pairings"][0]["id"] == PAIR_ID, pairings
+
+        with hub([binary], env, port, address="::1"):
+            hosts = send("/api/hosts")[1]["hosts"]
+            assert [host["connect_address"] for host in hosts] == ["[::1]:48989"]
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=lambda path: str(Path(path).resolve()))
@@ -980,3 +1022,4 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="moonlight-compatibility-") as temp:
         verify(opts.binary, old_command, Path(temp))
         verify_sunshine_setup(opts.binary, Path(temp) / "initialization")
+        verify_ipv6(opts.binary, Path(temp) / "ipv6")

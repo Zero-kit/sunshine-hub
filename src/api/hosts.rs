@@ -115,14 +115,24 @@ pub(super) async fn route(
             let body = json_body(request).await?;
             let address = body["address"]
                 .as_str()
-                .filter(|address| {
-                    (1..=253).contains(&address.len())
-                        && address.as_bytes()[0].is_ascii_alphanumeric()
-                        && address
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c))
+                .map(str::trim)
+                .map(|address| {
+                    address
+                        .strip_prefix('[')
+                        .and_then(|v| v.strip_suffix(']'))
+                        .unwrap_or(address)
                 })
-                .ok_or_else(|| ApiError::bad("请输入有效的 IPv4 地址或 DNS 主机名"))?;
+                .filter(|address| {
+                    address.parse::<std::net::IpAddr>().is_ok()
+                        || ((1..=253).contains(&address.len())
+                            && address.as_bytes()[0].is_ascii_alphanumeric()
+                            && address
+                                .bytes()
+                                .all(|c| c.is_ascii_alphanumeric() || b".-".contains(&c)))
+                })
+                .ok_or_else(|| {
+                    ApiError::bad("请输入 IPv4、IPv6 地址或 DNS 主机名，端口请单独填写")
+                })?;
             let port = body
                 .get("port")
                 .map_or(Some(u64::from(DEFAULT_PORT)), Value::as_u64)

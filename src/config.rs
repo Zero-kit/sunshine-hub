@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     env, fs,
     io::{self, Write},
-    net::Ipv4Addr,
+    net::{IpAddr, Ipv4Addr},
     path::{Path, PathBuf},
 };
 
@@ -27,7 +27,7 @@ pub struct SunshineConfig {
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Config {
-    pub bind: Ipv4Addr,
+    pub bind: IpAddr,
     pub port: u16,
     pub networks: Vec<String>,
     pub auto_networks: bool,
@@ -36,7 +36,8 @@ pub struct Config {
     pub scan: bool,
     pub mdns: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub mdns_interfaces: Option<Vec<Ipv4Addr>>,
+    pub mdns_interfaces: Option<Vec<IpAddr>>,
+    pub ipv6_networks: Vec<ipnet::Ipv6Net>,
     pub mappings: BTreeMap<String, String>,
     pub sunshine: BTreeMap<String, SunshineConfig>,
     pub state_file: PathBuf,
@@ -51,7 +52,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            bind: Ipv4Addr::LOCALHOST,
+            bind: IpAddr::V4(Ipv4Addr::LOCALHOST),
             port: SETUP_PORT,
             networks: Vec::new(),
             auto_networks: false,
@@ -59,6 +60,7 @@ impl Default for Config {
             scan: true,
             mdns: true,
             mdns_interfaces: None,
+            ipv6_networks: Vec::new(),
             mappings: BTreeMap::new(),
             sunshine: BTreeMap::new(),
             state_file: "hosts.json".into(),
@@ -85,7 +87,7 @@ impl Settings {
                 bind: env::var("HUB_SETUP_BIND")
                     .unwrap_or_else(|_| "0.0.0.0".into())
                     .parse()
-                    .context("HUB_SETUP_BIND 必须是 IPv4 地址")?,
+                    .context("HUB_SETUP_BIND 必须是 IPv4 或 IPv6 地址")?,
                 port: env::var("HUB_SETUP_PORT")
                     .ok()
                     .map(|port| port.parse())
@@ -108,8 +110,8 @@ impl Settings {
         }
 
         ensure!(
-            !config.trust_loopback_proxy || config.bind == Ipv4Addr::LOCALHOST,
-            "trust_loopback_proxy 仅适用于 Hub 监听 127.0.0.1"
+            !config.trust_loopback_proxy || config.bind.is_loopback(),
+            "trust_loopback_proxy 仅适用于 Hub 监听本机回环地址"
         );
         let settings = Self {
             path,
@@ -170,7 +172,7 @@ impl Settings {
         let username = env::var("HUB_USERNAME").unwrap_or_else(|_| "hub".into());
         let managed = self.config.managed_access
             || self.access_file().exists()
-            || self.config.bind != Ipv4Addr::LOCALHOST
+            || !self.config.bind.is_loopback()
             || self.config.trust_loopback_proxy;
         crate::access::Access::load(
             self.access_file(),

@@ -1,17 +1,31 @@
 # Sunshine Hub
 
-Sunshine Hub 是一个自托管的 Sunshine 主机管理面板，支持自动发现、PIN 配对和网页串流。打开面板即可查看主机当前的连接地址、编辑 Sunshine 应用和串流设置，也可以通过串流网关在浏览器里控制桌面。异地访问可以使用已有的组网或子网路由。
+Sunshine Hub 是一个自托管的 Sunshine 管理面板。它能发现局域网里的 Sunshine 主机、审批 Moonlight 配对、管理 Sunshine 应用和串流设置，也能在浏览器里打开远端桌面或游戏。
 
-Docker 镜像内置 Moonlight Web Stream，连接 Sunshine 管理账号后，可在主机卡片一键启用网页串流。从源码启动时，可以让 Hub 启动已安装的网关，或连接现有网关。自动鼠标目前面向 Windows 被控主机，切换效果取决于游戏和浏览器。
+## 快速开始
+
+在能访问 Sunshine 的 Linux 主机或 NAS 上运行。镜像内置网页串流网关。 [GHCR 镜像](https://github.com/Zero-kit/sunshine-hub/pkgs/container/sunshine-hub)
+
+```sh
+docker run -d --name sunshine-hub --restart unless-stopped \
+  --network host -v moonlight-hub:/data ghcr.io/zero-kit/sunshine-hub:latest
+```
+
+1. 在浏览器打开 `http://部署机IP:8080`，按向导创建 Hub 账号，保存发现设置。
+2. 等待主机出现，或点「新增主机」输入地址。在主机卡片点「初始化 Sunshine」或「连接 Sunshine」，按提示保存 Sunshine 管理账号。
+3. 在浏览器串流时，点「启用网页串流 → 开始配对」。配对后可从「网页串流」打开桌面，或从「启动应用」选择游戏。
+4. 使用原生 Moonlight 时，在客户端添加卡片上的连接地址并发起配对。回 Hub 点「Moonlight PIN」，选中待配对设备，输入客户端显示的四位 PIN。
+
+命名卷 `moonlight-hub` 保存 Hub 账号、主机和配对记录。升级或重建容器时继续挂载同一个卷。首次启动可用 `-e HUB_SETUP_PORT=其他端口` 调整监听端口。
 
 ## 项目功能
 
 | 功能 | 用法 |
 | --- | --- |
-| 自动发现主机 | Hub 在 Sunshine 所在局域网监听 mDNS，并用指定网段扫描兜底。IP 变化后，Hub 按 Sunshine 的主机 ID 更新原记录并保留别名。 |
-| 手动添加主机 | 输入 IPv4 或 DNS 主机名，可选填自定义端口和显示名称。 |
+| 自动发现主机 | Hub 在 Sunshine 所在局域网监听 mDNS，并扫描指定的 IPv4 网段。IP 变化后，Hub 按 Sunshine 的主机 ID 更新原记录并保留别名。 |
+| 手动添加主机 | 输入 IPv4、IPv6 或 DNS 主机名，可选填自定义端口和显示名称。 |
 | 查看状态和连接地址 | 主机卡片显示空闲、会话占用或离线，并提供可直接填入 Moonlight 的连接地址。 |
-| 网页串流 | 从主机卡片点「启用网页串流 → 开始配对」，然后点「网页串流」打开 Desktop，或点「启动应用」选择其他 Sunshine 应用。播放器的「控制 → 网络」可开关悬浮窗，游玩时可查看延迟和 WebSocket 实际码率、帧率。浏览器会记住显隐和左上、右上的位置选择。 |
+| 网页串流 | 在浏览器控制桌面和游戏，可选择画质和传输方式。播放器的「控制 → 网络」可开启悬浮窗，游玩时可查看延迟和 WebSocket 实际码率、帧率。 |
 | Hub 登录 | 首次设置时创建账号。登录后可在网页修改用户名和密码。 |
 | 在网页完成 PIN 审批 | 先在 Moonlight 发起配对，再回 Hub 选择待配对设备、输入四位 PIN。弹窗会自动刷新请求，并显示 Sunshine 返回的结果。 |
 | 管理 Sunshine | 连接管理账号后，从主机卡片打开「管理 Sunshine」，编辑应用列表、码率上限和 HEVC / AV1 设置。 |
@@ -42,34 +56,11 @@ Docker 镜像内置 Moonlight Web Stream，连接 Sunshine 管理账号后，可
 
 异地使用原生 Moonlight 时，客户端需要能访问 Sunshine。用网页串流时，浏览器访问 Hub，部署机连接 Sunshine。网络路径和 HTTP 或 HTTPS 由部署环境选择。
 
-## 第一次使用
+## Docker 部署与更新
 
-1. 在 Sunshine 所在的局域网启动 Hub，并在浏览器打开面板。
-2. 等待主机出现，或点「新增主机」输入地址。在主机卡片点「初始化 Sunshine」或「连接 Sunshine」，按[网页配对设置](#在网页配置)验证并保存该主机的 Sunshine 管理凭据。
-3. 用浏览器串流时，点「启用网页串流 → 开始配对」。成功后可从「网页串流」打开桌面或从「启动应用」启动其他应用。
-4. 用原生 Moonlight 时，在客户端添加卡片显示的连接地址并发起配对。回 Hub 点「Moonlight PIN」，选中刚才发起请求的设备并提交客户端显示的四位 PIN。
+### 使用 Compose 部署
 
-## Docker 部署
-
-### 从镜像首次启动
-
-在 Sunshine 所在局域网的 Linux 主机或 NAS 上运行。镜像发布后，将第一行替换成实际的 GHCR 镜像地址。也可以先在项目目录运行 `docker build -t sunshine-hub:local .`，再把第一行设为 `IMAGE=sunshine-hub:local`。
-
-```sh
-IMAGE=ghcr.io/owner/sunshine-hub:latest
-docker run -d --name sunshine-hub --restart unless-stopped \
-  --network host -v moonlight-hub:/data "$IMAGE"
-```
-
-1. 在可信局域网打开 `http://部署机IP:8080`。在首次设置页输入用户名、密码并确认，即可创建 Hub 账号。
-2. 首次设置默认自动识别部署机的局域网。点「保存并发现主机」后，Hub 开始用 mDNS 和扫描发现 Sunshine。通过路由访问的其他网段可以手动补充。
-3. 在主机卡片按[配对设置](#在网页配置)连接 Sunshine 管理账号，随后即可启用网页串流。
-
-组网由你现有的网络负责。命名卷 `moonlight-hub` 保存首次设置、Hub 登录信息、主机记录和配对设置。内置网关的配对记录也保存在卷里。从 Python 版升级到 Rust 版时，用同一个卷重建容器即可继续使用原配置。使用 Compose 的部署继续挂载原来的 `data/` 目录。若 `8080` 已占用，可在首次启动时用 `-e HUB_SETUP_PORT=其他端口` 指定端口。
-
-### 使用 Compose 自定义部署
-
-需要挂载自己的配置文件或调整运行账号时，可使用仓库里的 Compose 文件。容器使用宿主机网络接收内网 mDNS，并自动识别宿主机网段。
+在项目目录准备配置与数据目录。Compose 使用宿主机网络接收 mDNS，Hub 从宿主机网卡识别扫描网段。
 
 ```sh
 umask 077
@@ -80,29 +71,32 @@ id -u
 id -g
 ```
 
-1. 示例配置默认监听 `127.0.0.1:8080`。要从其他设备打开网页，将 `data/hub.json` 中的 `bind` 改为这些设备可达的宿主机 IPv4 地址。首次打开时按向导创建账号。
+1. 示例配置默认监听 `127.0.0.1:8080`。要从其他设备打开网页，将 `data/hub.json` 中的 `bind` 改为这些设备可达的宿主机 IP 地址。首次打开时按向导创建账号。
 2. 在 `.env` 中把 `HUB_UID` 和 `HUB_GID` 填成拥有 `data/` 目录的非 root 用户的 UID 和 GID。确保该用户可读配置、可写目录。HTTPS 的证书和私钥可放在 `data/`，配置中的相对路径以此目录为基准。
-3. 从本地源码构建并启动：
-
-```sh
-docker compose up -d --build --wait
-docker compose logs -f hub
-```
-
-配置文件、主机记录和网页保存的配对设置都留在 `data/`。容器重建后会继续使用这些文件。
-
-### GitHub Actions 与镜像升级
-
-推送到 `main` 后，[Docker 工作流](.github/workflows/docker.yml)会运行单测和容器兼容性检查，通过后把 `linux/amd64` 和 `linux/arm64` 镜像发布到 `ghcr.io/<账号或组织>/<仓库>`。`latest` 和 `main` 指向同一次构建，`sha-<提交 SHA>` 可锁定具体提交。推送 `v1.0.0` 这样的 Git 标签会发布对应版本。面向 `main` 的 Pull Request 会运行同一套检查。发布使用 Actions 提供的 `GITHUB_TOKEN`。
-
-镜像发布后，把 `.env` 里的 `HUB_IMAGE` 改为你的 GHCR 镜像，例如 `ghcr.io/owner/sunshine-hub:latest`，然后运行：
+3. 在 `.env` 中设置 `HUB_IMAGE=ghcr.io/zero-kit/sunshine-hub:latest`，拉取并启动镜像。升级时可再次运行同样的命令。
 
 ```sh
 docker compose pull
 docker compose up -d --no-build --wait
 ```
 
-私有镜像需先在部署机登录 GHCR。运行时密码、私钥和 `data/` 只保留在部署机。以上配置不会进入仓库或镜像构建上下文。
+配置文件、主机记录和网页保存的配对设置都留在 `data/`。容器重建后会继续使用这些文件。
+
+### 从源码构建镜像
+
+在项目目录构建后，可以将快速开始命令里的镜像替换为 `sunshine-hub:local`。
+
+```sh
+docker build -t sunshine-hub:local .
+```
+
+使用 Compose 本地构建时，将 `.env` 的 `HUB_IMAGE` 设为 `sunshine-hub:local`，运行 `docker compose up -d --build --wait`。Dockerfile 会从 `vendor/` 编译固定版本的 Moonlight Web Stream 和 Moonlight Common Rust，并生成播放器资源。 [网关源码、许可证与升级步骤](vendor/README.md)
+
+### 镜像发布
+
+推送到 `main` 后，GitHub Actions 运行单测和容器兼容性检查，通过后发布 `linux/amd64` 与 `linux/arm64` 镜像。面向 `main` 的 Pull Request 运行同样的检查。
+
+`latest` 和 `main` 指向同一次构建，`sha-<提交 SHA>` 可锁定具体构建。推送 `v1.0.0` 这类版本标签会发布同名镜像标签。镜像记录了对应的源码提交与网关上游版本。 [Docker 工作流](.github/workflows/docker.yml)
 
 ## 从源码启动
 
@@ -119,28 +113,40 @@ cargo run --locked --release -- --config hub.json
 
 浏览器登录有效期为 8 小时，退出登录会立即撤销该浏览器的会话。脚本可以继续使用 HTTP Basic Auth 和原有的 `X-Hub-Request: 1` 请求头。
 
-要从其他设备访问，将 `bind` 改为这些设备可达的 Hub IPv4 地址。局域网可直接用 HTTP。需要加密浏览器与 Hub 之间的连接时，可配置 Hub 自己的证书，也可在 Hub 前接 HTTPS 反向代理。使用同机反向代理时，让 Hub 监听 `127.0.0.1`，启用 `trust_loopback_proxy`，并让代理保留原始 Host 和 Authorization，覆盖 `X-Forwarded-Proto` 为 `https`。
+要从其他设备访问，将 `bind` 改为这些设备可达的 Hub IP 地址。局域网可直接用 HTTP。使用 Hub 自带的 HTTPS 时，把下列 `tls` 字段合并到配置中。
 
 ```json
-"tls": {"cert": "hub-fullchain.pem", "key": "hub-key.pem"}
+{
+  "tls": {"cert": "hub-fullchain.pem", "key": "hub-key.pem"}
+}
 ```
 
-客户端需要能够访问 Sunshine 的 GameStream 端口。Sunshine 管理端口只需让 Hub 访问。如果路由端显式配置了地址转换，可通过 `mappings` 让卡片使用转换后的连接地址，例如：
+使用同机 HTTPS 反向代理时，让 Hub 监听 `127.0.0.1` 或 `::1`，启用 `trust_loopback_proxy`，并让代理保留原始 Host 和 Authorization，覆盖 `X-Forwarded-Proto` 为 `https`。
+
+原生 Moonlight 客户端需要能够访问 Sunshine 的 GameStream 端口。Sunshine 管理端口只需让 Hub 访问。路由端配置了 IPv4 地址转换时，可通过 `mappings` 让卡片显示转换后的连接地址，并把原网段加入 `networks`。
 
 ```json
-"mappings": {"192.168.1.0/24": "10.1.1.0/24"}
+{
+  "networks": ["192.168.1.0/24"],
+  "mappings": {"192.168.1.0/24": "10.1.1.0/24"}
+}
 ```
+
+### IPv6
+
+- Sunshine 在配置中设置 `address_family = both` 后可以同时使用 IPv4 和 IPv6。Hub 可将 `bind` 设为自己的 IPv6 地址，例如 `"fd00::20"`。浏览器打开 `http://[fd00::20]:8080/`。也可用 `"::"` 监听所有 IPv6 接口，此时是否同时接收 IPv4 由宿主机决定。镜像首次启动可通过 `HUB_SETUP_BIND` 设定该地址。 [Sunshine 网络设置](https://docs.lizardbyte.dev/projects/sunshine/v2026.214.30634/md_docs_2configuration.html#address_family)
+- 在 Hub 的「新增主机」填写 Sunshine 的 IPv6 地址或 DNS 名称。本地 ULA 地址可直接添加。使用全局 IPv6 地址时，将主机所在网段加入 Hub 的 `ipv6_networks`，例如 `"ipv6_networks": ["2001:db8:1234::/64"]`。启用 mDNS 后，Hub 也会用该列表中的网段匹配发现的 IPv6 地址。定时网段扫描使用 IPv4。
+- 原生 Moonlight 可手动添加 IPv6 主机。浏览器通过 IPv6 访问 Hub 时，可以在启动串流前打开画质设置的「更多选项」，将传输方式设为 WebSocket。内置网关的 WebRTC 媒体监听使用 IPv4。 [Moonlight 配置指南](https://github.com/moonlight-stream/moonlight-docs/wiki/Setup-Guide)
 
 ## 发现与新增
 
 - Hub 启动时扫描配置的网段，每 60 秒重新扫描 GameStream HTTP 默认端口 `47989`。支持在页面手动触发。IPv4 网段总地址数上限为 4096。
-- mDNS 在 Hub 所在的局域网监听 `_nvstream._tcp.local.`。多网卡机器可用 `mdns_interfaces` 指定 Hub 的内网网卡 IPv4 地址，例如 `["192.168.1.10"]`。
-- 首页「发现状态 → 发现设置」可以启停 mDNS 和定时扫描。保存后立即生效，浏览器也会显示当前使用的网段。
-- 在页面点「新增主机」可填 IPv4 或 DNS 名称、自定义 GameStream HTTP 端口和显示名称。使用相同 Sunshine 主机重新添加，可更新保存的地址和别名。
+- mDNS 在 Hub 所在的局域网监听 `_nvstream._tcp.local.`。多网卡机器可用 `mdns_interfaces` 指定 Hub 的内网网卡地址，例如 `["192.168.1.10"]`。
+- 在页面点「新增主机」可填 IP 地址或 DNS 名称、自定义 GameStream HTTP 端口和显示名称。使用相同 Sunshine 主机重新添加，可更新保存的地址和别名。
 - 在「管理 Sunshine → 编辑名称」可以修改主机显示名称。留空使用 Sunshine 主机名。离线或未连接管理账号时，从「主机详情」编辑。
 - 在「管理 Sunshine」右下角点「删除主机」，可以清除 Hub 保存的地址、别名、网页保存的 Sunshine 管理凭据和当前浏览器记住的分辨率，并在 Hub 中关闭该主机的自动鼠标。离线或未连接管理账号时，从「主机详情」删除。扫描和 mDNS 可以重新发现这台主机。
 - Hub 用 Sunshine 的 `uniqueid` 合并记录，换 IP 后保留别名。最近 90 秒内无法确认的主机显示为离线。状态文件默认是配置目录里的 `hosts.json`，也可指定 `state_file`。
-- 在「发现状态 → 发现设置」可以启停局域网广播、定时扫描和「自动识别局域网」。自动模式跟随部署机的活动私有 IPv4 网卡，可在「扫描网卡」选择一张或使用所有可用网卡。选中的网卡离线时，扫描继续使用手动补充的网段。大于 `/20` 的直连网段默认使用包含网卡地址的 `/24`。通过路由访问的其他网段可填入 `networks`，有地址映射时也要包含映射的原网段。手动添加的私有 IPv4 主机可独立于扫描范围访问，也可填能由 Hub 解析的 DNS 主机名。
+- 首页「发现状态 → 发现设置」可以启停 mDNS、定时扫描和「自动识别局域网」，保存后立即生效。「扫描网卡」可指定一张网卡或使用所有可用网卡。选中的网卡离线时，扫描继续使用手动补充的网段。大于 `/20` 的直连网段默认使用包含网卡地址的 `/24`。通过路由访问的其他网段可填入 `networks`，有地址映射时也要包含映射的原网段。手动添加的私有 IPv4 主机可独立于扫描范围访问。
 
 ## Sunshine 管理账号与 PIN 配对
 
@@ -167,9 +173,9 @@ Hub 使用 Sunshine 支持待配对列表和 `pairing_id` 的 PIN API，对照�
 
 ## 网页串流（原生运行）
 
-Docker 镜像使用 [Moonlight Web Stream v3.0.2](https://github.com/MrCreativ3001/moonlight-web-stream/releases/tag/v3.0.2)，其 [GPL-3.0 许可证与对应源码](https://github.com/MrCreativ3001/moonlight-web-stream/tree/v3.0.2) 来自上游。网关由 Hub 启动，网页入口沿用 Hub 的访问地址和登录。
+原生运行 Hub 时，可解压对应系统的网关发布包并为 `web-server` 设置执行权限。以 `HUB_WEB_STREAM_BIN=/绝对路径/web-server` 启动 Hub，网关会随 Hub 启动。网关通过 IPv6 连接 Sunshine 时，请使用从本仓库源码构建的版本。 [网关发布包](https://github.com/MrCreativ3001/moonlight-web-stream/releases/tag/v3.0.2) · [本地网关源码](vendor/README.md)
 
-原生运行时，从上游下载对应系统的发布包并解压，给 `web-server` 执行权限。以 `HUB_WEB_STREAM_BIN=/绝对路径/web-server` 启动 Hub，Hub 会启动网关，之后可从主机卡片一键配对。备份 Hub 数据目录时，一并保存 `web-stream-client/` 和 `web-stream-hosts.json`，即可保留网关的配对记录。
+备份 Hub 数据目录时，一并保存 `web-stream-client/` 和 `web-stream-hosts.json`，即可保留内置网关的配对记录。
 
 ### 已有独立网关
 
@@ -189,6 +195,8 @@ Docker 镜像使用 [Moonlight Web Stream v3.0.2](https://github.com/MrCreativ30
 ```
 
 重启两个进程后，从 Hub 主机卡片点「启用网页串流 → 开始配对」。Hub 会按 Sunshine 主机 ID 匹配已有网关主机，并保存新配对的映射。原有 `web_stream.hosts` 配置也支持继续使用。
+
+## 使用网页串流
 
 从主机卡片或 Sunshine 管理页点「网页串流」，播放器会在新标签页打开 Desktop。只配置了游戏时，可以直接点「启动应用」。首次使用默认请求 1080p60。点画质按钮可选择分辨率、自定义宽高，或在「更多选项」调整帧率、码率、HDR 和传输方式。Hub 会记住这台主机的选择。Sunshine 地址变更时，可从串流启动页或「启动应用」点「修复网页串流配对」。Hub 会确认新地址属于原主机，并在配对成功后使用新地址。应用列表暂时无法读取时，可以在列表内点「重新读取」。所选应用已从 Sunshine 移除时，可以直接重新选择应用。
 

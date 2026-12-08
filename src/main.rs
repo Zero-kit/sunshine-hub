@@ -19,7 +19,7 @@ use std::{
     env,
     fs::File,
     io::BufReader,
-    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -64,7 +64,7 @@ async fn run() -> Result<()> {
         return healthcheck(&settings).await;
     }
     let tls = settings.tls_files().map(tls_acceptor).transpose()?;
-    let address = SocketAddrV4::new(settings.config.bind, settings.config.port);
+    let address = SocketAddr::new(settings.config.bind, settings.config.port);
     let listener = TcpListener::bind(address)
         .await
         .with_context(|| format!("无法监听 {address}"))?;
@@ -140,12 +140,12 @@ fn tls_acceptor(files: TlsFiles) -> Result<TlsAcceptor> {
 
 async fn healthcheck(settings: &Settings) -> Result<()> {
     let bind = settings.config.bind;
-    let ip = if bind.is_unspecified() {
-        Ipv4Addr::LOCALHOST
-    } else {
-        bind
+    let ip = match bind {
+        IpAddr::V4(ip) if ip.is_unspecified() => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        IpAddr::V6(ip) if ip.is_unspecified() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+        _ => bind,
     };
-    let address = SocketAddrV4::new(ip, settings.config.port);
+    let address = SocketAddr::new(ip, settings.config.port);
     let request = wire::request(address, "/healthz").body(Full::default())?;
     let budget = Duration::from_secs(3);
     let (status, body) = timeout(budget, async {

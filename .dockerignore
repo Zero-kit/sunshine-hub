@@ -6,3 +6,11 @@
 !src/**
 !static/
 !static/**
+!vendor/
+!vendor/**
+vendor/**/target/
+vendor/**/node_modules/
+vendor/**/dist/
+vendor/moonlight-web-stream/rust_modules/
+vendor/**/web/uniffi/
+vendor/**/web/api_bindings.ts

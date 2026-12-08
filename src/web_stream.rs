@@ -597,8 +597,13 @@ fn gateway_unavailable() -> ApiError {
 fn gateway_address_changed(detail: &Value, host: &PublicHost) -> bool {
     detail["address"]
         .as_str()
-        .and_then(|address| address.parse::<std::net::Ipv4Addr>().ok())
-        .is_some_and(|address| address != host.ip)
+        .and_then(|address| {
+            address
+                .trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .ok()
+        })
+        .is_some_and(|address| address.to_canonical() != host.ip.to_canonical())
         || detail["http_port"]
             .as_u64()
             .is_some_and(|port| port != u64::from(host.http_port))
