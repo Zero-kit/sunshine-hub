@@ -105,7 +105,7 @@ impl VideoChannel {
         // Check video format
         let format = setup.format;
         let Some(codec) = self.video_formats.remove(&format) else {
-            return Err(AppError::WebRtcClientCodecNotSupported);
+            return Err(AppError::StreamCodecNotSupported);
         };
 
         // Create video track
@@ -467,26 +467,17 @@ fn get_video_formats(sdp: &Session) -> HashMap<VideoFormat, RTCRtpCodecParameter
                 },
             );
         } else if codec.eq_ignore_ascii_case("AV1") {
-            // Get profile
-            let mut format = VideoFormat::Av1Main8;
-
-            let attributes = sdp_fmtp_line.split(";");
-            for (attribute, value) in attributes.filter_map(|attribute| attribute.split_once("=")) {
-                if attribute == "profile" {
-                    match value {
-                        "1" => format = VideoFormat::Av1Main8,
-                        "2" => format = VideoFormat::Av1High8_444,
-                        "4" => {
-                            // TODO: range extensions
-                        }
-                        // TODO: how do the Main10 / High10 profiles work?
-                        _ => debug!(profile = ?value, "unknown av1 profile"),
-                    }
-                }
+            // AV1 RTP defaults to Main profile (0). Advertise the SDR format
+            // this path can negotiate without a browser bit-depth signal.
+            let profile = sdp_fmtp_line
+                .split(';')
+                .find_map(|part| part.trim().strip_prefix("profile="));
+            if profile.is_some_and(|profile| profile.trim() != "0") {
+                continue;
             }
 
             formats.insert(
-                format,
+                VideoFormat::Av1Main8,
                 RTCRtpCodecParameters {
                     rtp_codec: RTCRtpCodec {
                         mime_type: MIME_TYPE_AV1.to_string(),

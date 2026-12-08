@@ -87,7 +87,10 @@
       <span class="player-spinner" aria-hidden="true"></span>
       <h1 id="player-message">正在连接主机</h1>
       <p id="player-help">连接成功后，画面会自动出现。</p>
-      <button class="primary" id="player-retry" type="button" hidden>重新连接</button>
+      <div class="player-recovery" id="player-recovery" hidden>
+        <button class="primary" id="player-retry" type="button">重新连接</button>
+        <button class="secondary" id="player-retry-h264" type="button" hidden>用 H.264 重试</button>
+      </div>
       <details id="player-diagnostics" hidden>
         <summary>连接详情</summary>
         <pre id="player-log"></pre>

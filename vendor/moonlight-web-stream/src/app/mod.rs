@@ -67,8 +67,8 @@ pub enum AppError {
     HostPaired,
     #[error("the host must be paired for this action")]
     HostNotPaired,
-    #[error("the client doesn't support the required codecs")]
-    WebRtcClientCodecNotSupported,
+    #[error("the requested stream codec is not supported")]
+    StreamCodecNotSupported,
     #[error("the stream was already closed")]
     StreamClosed,
     // -- Unauthorized
@@ -129,7 +129,7 @@ impl ResponseError for AppError {
             Self::HostNotPaired => HttpResponse::new(StatusCode::FORBIDDEN),
             Self::HostPaired => HttpResponse::new(StatusCode::NOT_MODIFIED)
                 .set_body(BoxBody::new("host not paired")),
-            Self::WebRtcClientCodecNotSupported => HttpResponse::new(StatusCode::BAD_REQUEST),
+            Self::StreamCodecNotSupported => HttpResponse::new(StatusCode::BAD_REQUEST),
             Self::UserNotFound => {
                 HttpResponse::new(StatusCode::NOT_FOUND).set_body(BoxBody::new("user not found"))
             }

@@ -109,6 +109,7 @@ pub struct LaunchOptions {
     fps: u16,
     bitrate: Option<u32>,
     hdr: bool,
+    codec: Option<&'static str>,
     transport: Option<&'static str>,
 }
 
@@ -136,19 +137,38 @@ impl LaunchOptions {
                     .ok_or_else(|| ApiError::bad("串流码率无效"))
             })
             .transpose()?;
-        let transport = match query_value(query, "transport") {
+        let mut transport = match query_value(query, "transport") {
             None => None,
             Some("auto") => Some("auto"),
             Some("webrtc") => Some("webrtc"),
             Some("websocket") => Some("websocket"),
             Some(_) => return Err(ApiError::bad("串流传输方式无效")),
         };
+        let codec = match query_value(query, "codec") {
+            None => None,
+            Some("auto") => Some("auto"),
+            Some("h264") => Some("h264"),
+            Some("h265") => Some("h265"),
+            Some("av1") => Some("av1"),
+            Some(_) => return Err(ApiError::bad("串流视频编码无效")),
+        };
+        let hdr = query_value(query, "hdr") == Some("true");
+        if hdr && matches!(codec, Some("h264" | "av1")) {
+            return Err(ApiError::bad("请求 HDR 时请选择 H.265 或自动协商"));
+        }
+        if codec == Some("av1") {
+            if transport == Some("websocket") {
+                return Err(ApiError::bad("AV1 串流需要 WebRTC"));
+            }
+            transport = Some("webrtc");
+        }
         Ok(Self {
             resolution: StreamResolution::from_query(query)?,
             app,
             fps,
             bitrate,
-            hdr: query_value(query, "hdr") == Some("true"),
+            hdr,
+            codec,
             transport,
         })
     }
@@ -165,6 +185,9 @@ impl LaunchOptions {
         }
         if let Some(transport) = self.transport {
             query.push_str(&format!("&dataTransport={transport}"));
+        }
+        if let Some(codec) = self.codec {
+            query.push_str(&format!("&videoCodec={codec}"));
         }
         query
     }
@@ -633,7 +656,7 @@ fn is_desktop(app: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{StreamResolution, allowed, browser_origin_ok, last_display_sample};
+    use super::{LaunchOptions, StreamResolution, allowed, browser_origin_ok, last_display_sample};
     use hyper::{HeaderMap, Method};
 
     #[test]
@@ -701,6 +724,34 @@ mod tests {
         ] {
             assert!(StreamResolution::from_query(Some(value)).is_err());
         }
+    }
+
+    #[test]
+    fn forwards_the_selected_video_codec_independently_of_transport() {
+        let options = LaunchOptions::from_query(Some("transport=webrtc&codec=h265")).unwrap();
+        assert_eq!(
+            options.player_query(),
+            "videoSize=1080p&fps=60&hdr=false&dataTransport=webrtc&videoCodec=h265"
+        );
+        assert!(
+            !LaunchOptions::from_query(None)
+                .unwrap()
+                .player_query()
+                .contains("videoCodec=")
+        );
+        assert!(LaunchOptions::from_query(Some("codec=unknown")).is_err());
+    }
+
+    #[test]
+    fn av1_launch_uses_webrtc_and_requires_sdr() {
+        let options = LaunchOptions::from_query(Some("codec=av1")).unwrap();
+        assert_eq!(
+            options.player_query(),
+            "videoSize=1080p&fps=60&hdr=false&dataTransport=webrtc&videoCodec=av1"
+        );
+        assert!(LaunchOptions::from_query(Some("codec=av1&transport=websocket")).is_err());
+        assert!(LaunchOptions::from_query(Some("codec=av1&hdr=true")).is_err());
+        assert!(LaunchOptions::from_query(Some("codec=auto&hdr=true")).is_ok());
     }
 
     #[test]

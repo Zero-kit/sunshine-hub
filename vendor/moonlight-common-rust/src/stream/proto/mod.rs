@@ -54,8 +54,8 @@ use crate::{
             },
         },
         video::{
-            DEFAULT_VIDEO_PORT, ServerCodecModeSupport, VideoCapabilities, VideoFormat,
-            VideoFormats, VideoSetup,
+            DEFAULT_VIDEO_PORT, VideoCapabilities, VideoFormat, VideoFormats, VideoSetup,
+            select_video_format,
         },
     },
 };
@@ -93,6 +93,8 @@ pub const DEFAULT_RTSP_PORT: u16 = 48010;
 
 #[derive(Debug, Error)]
 pub enum MoonlightStreamSetupError {
+    #[error("no shared video codec for the requested color depth")]
+    VideoCodecUnavailable,
     #[error("sunshine returned the wrong session id: \"{session}\"")]
     WrongSessionId {
         expected_session: String,
@@ -982,75 +984,16 @@ impl MoonlightStreamSetup {
             selected_config
         };
 
-        // -- Select Video Format
-        // Av1 is not supported in this implementation currently
-        // See https://github.com/moonlight-stream/moonlight-common-c/blob/7b026e77be62175104640e7e722b758df6d3d0d7/src/RtspConnection.c#L1090-L1136
-        let negotiated_video_format;
-
-        if self
-            .client_config
-            .server_codec_mode_support
-            .intersects(ServerCodecModeSupport::MASK_HEVC)
-            && self
-                .client_settings
-                .supported_video_formats
-                .intersects(VideoFormats::MASK_H265)
-        {
-            // H265 Rext 10
-            if self
-                .client_config
-                .server_codec_mode_support
-                .contains(ServerCodecModeSupport::HEVC_REXT10_444)
-                && self
-                    .client_settings
-                    .supported_video_formats
-                    .contains(VideoFormats::H265_REXT10_444)
-            {
-                negotiated_video_format = VideoFormat::H265Rext10_444;
-            } else
-            // H265 Main 10
-            if self
-                .client_config
-                .server_codec_mode_support
-                .contains(ServerCodecModeSupport::HEVC_MAIN10)
-                && self
-                    .client_settings
-                    .supported_video_formats
-                    .contains(VideoFormats::H265_MAIN10)
-            {
-                negotiated_video_format = VideoFormat::H265Main10;
-            } else
-            // H265 Rext 8
-            if self
-                .client_config
-                .server_codec_mode_support
-                .contains(ServerCodecModeSupport::HEVC_REXT8_444)
-                && self
-                    .client_settings
-                    .supported_video_formats
-                    .contains(VideoFormats::H265_REXT8_444)
-            {
-                negotiated_video_format = VideoFormat::H265Rext8_444;
-            } else {
-                negotiated_video_format = VideoFormat::H265;
-            }
-        } else {
-            // H264 High 8
-            if self
-                .client_config
-                .server_codec_mode_support
-                .contains(ServerCodecModeSupport::H264_HIGH8_444)
-                && self
-                    .client_settings
-                    .supported_video_formats
-                    .contains(VideoFormats::H264_HIGH8_444)
-            {
-                negotiated_video_format = VideoFormat::H264High8_444;
-            } else {
-                // Default H264
-                negotiated_video_format = VideoFormat::H264;
-            }
+        let mut formats = self.client_settings.supported_video_formats;
+        if !server_sdp.video_formats.intersects(VideoFormats::MASK_AV1) {
+            formats.remove(VideoFormats::MASK_AV1);
         }
+        let negotiated_video_format = select_video_format(
+            formats,
+            self.client_config.server_codec_mode_support,
+            self.client_settings.hdr,
+        )
+        .ok_or(MoonlightStreamSetupError::VideoCodecUnavailable)?;
 
         // Repair percent
         // https://github.com/moonlight-stream/moonlight-common-c/blob/435bc6a5a4852c90cfb037de1378c0334ed36d8e/src/SdpGenerator.c#L224-L230
@@ -1074,13 +1017,13 @@ impl MoonlightStreamSetup {
             | VideoFormat::H265Rext10_444
             | VideoFormat::H265Main10
             | VideoFormat::H265Rext8_444 => {
-                self.video_capabilities.reference_frame_invalidation_h264
+                self.video_capabilities.reference_frame_invalidation_h265
             }
             VideoFormat::Av1Main8
             | VideoFormat::Av1Main10
             | VideoFormat::Av1High8_444
             | VideoFormat::Av1High10_444 => {
-                self.video_capabilities.reference_frame_invalidation_h265
+                self.video_capabilities.reference_frame_invalidation_av1
             }
         };
         let max_num_reference_frames = if reference_frame_invalidation_supported {

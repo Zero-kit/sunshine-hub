@@ -59,7 +59,7 @@ use webrtc::peer_connection::{
 
 use crate::api::stream::webrtc::convert::into_webrtc_ice_candidate;
 use crate::api::stream::webrtc::ice_servers::generate_ice_servers;
-use crate::api::stream::{PACKET_SIZE, apply_role_restrictions};
+use crate::api::stream::{PACKET_SIZE, apply_role_restrictions, ensure_video_format};
 use crate::app::App;
 use crate::app::host::HostId;
 use crate::app::stream::{ExternalStreamEvent, Stream, StreamId};
@@ -455,12 +455,12 @@ pub async fn webrtc_post(
     // Cancel connection if no audio or video format was detected as supported
     let Some(_audio_config) = audio_config else {
         error!("failed to start stream because no audio codec is supported by the client");
-        return Err(AppError::WebRtcClientCodecNotSupported);
+        return Err(AppError::StreamCodecNotSupported);
     };
 
     if supported_video_formats.is_empty() {
         error!("failed to start stream because no video codec is supported by the client");
-        return Err(AppError::WebRtcClientCodecNotSupported);
+        return Err(AppError::StreamCodecNotSupported);
     }
 
     let mut settings = MoonlightStreamSettings {
@@ -495,6 +495,7 @@ pub async fn webrtc_post(
     let server_version = host.version().await?;
     let gfe_version = host.gfe_version().await?;
     let server_codec_mode_support = host.server_codec_mode_support().await?;
+    ensure_video_format(server_codec_mode_support, &settings)?;
     settings.adjust_for_server(server_version, &gfe_version, server_codec_mode_support)?;
 
     // Generate key and iv

@@ -146,6 +146,11 @@ function parseSettingsFromQuery(queryParams: URLSearchParams): Partial<Settings>
         settings.dataTransport = dataTransport as TransportType
     }
 
+    const videoCodec = queryParams.get("videoCodec")
+    if (videoCodec === "h264" || videoCodec === "h265" || videoCodec === "av1" || videoCodec === "auto") {
+        settings.videoCodec = videoCodec
+    }
+
     return settings
 }
 

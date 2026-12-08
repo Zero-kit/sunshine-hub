@@ -48,6 +48,7 @@ const streamChoices = new Map();
 const streamQualities = new Map();
 const cardHosts = new WeakMap();
 const dropdowns = mountDropdowns();
+const videoCodecs = new Set(["auto", "h264", "h265", "av1"]);
 
 function empty(title, description) {
   const element = document.createElement("div");
@@ -77,6 +78,7 @@ function streamLink(id, choice) {
   const quality = streamQuality(id);
   if (quality.fps) query.set("fps", quality.fps);
   if (quality.bitrate) query.set("bitrate", quality.bitrate * 1000);
+  if (videoCodecs.has(quality.codec)) query.set("codec", quality.codec);
   if (quality.transport) query.set("transport", quality.transport);
   if (quality.hdr) query.set("hdr", "true");
   return desktopPath(id) + "?" + query;
@@ -102,6 +104,19 @@ function paintResolutionDialog() {
   resolutionCustom.disabled = !custom;
 }
 
+function paintCodecSettings() {
+  const { codec, transport, hdr } = resolutionForm.elements;
+  const av1 = codec.value === "av1";
+  if (av1 && transport.value === "websocket") transport.value = "webrtc";
+  transport.querySelector('option[value="websocket"]').disabled = av1;
+  dropdowns.get(transport)?.();
+  hdr.disabled = av1 || codec.value === "h264";
+  const hint = byId("stream-codec-hint");
+  hint.textContent = av1 ? "AV1 使用 WebRTC 和 SDR，需要浏览器与 Sunshine 都支持。"
+    : codec.value === "h265" ? "H.265 需要浏览器与 Sunshine 都支持。通过 HTTP 串流时优先使用 WebRTC。" : "";
+  hint.hidden = !hint.textContent;
+}
+
 function openResolution(host) {
   const selected = streamChoice(host.id);
   const [width = "1920", height = "1080"] = selected.includes("x") ? selected.split("x") : [];
@@ -115,17 +130,31 @@ function openResolution(host) {
   const fields = resolutionForm.elements;
   fields.fps.value = quality.fps || "60";
   fields.bitrate.value = quality.bitrate || "";
+  fields.codec.value = videoCodecs.has(quality.codec) ? quality.codec : "h264";
   fields.transport.value = quality.transport || "";
   fields.hdr.checked = !!quality.hdr;
   dropdowns.get(fields.fps)?.();
-  dropdowns.get(fields.transport)?.();
+  dropdowns.get(fields.codec)?.();
   resolutionForm.querySelector(".stream-quality").open = false;
   byId("resolution-host").textContent = host.name;
   paintResolutionDialog();
+  paintCodecSettings();
   resolutionDialog.showModal();
 }
 
 resolutionChoice.addEventListener("change", paintResolutionDialog);
+resolutionForm.elements.codec.addEventListener("change", paintCodecSettings);
+const resolutionPixels = { "720p": 1280 * 720, "1080p": 1920 * 1080, "1440p": 2560 * 1440, "4k": 3840 * 2160 };
+for (const button of resolutionForm.querySelectorAll("[data-bitrate-multiplier]")) {
+  button.addEventListener("click", () => {
+    const selected = resolutionChoice.value;
+    if (selected === "custom" && (!resolutionWidth.reportValidity() || !resolutionHeight.reportValidity())) return;
+    const pixels = selected === "custom" ? resolutionWidth.valueAsNumber * resolutionHeight.valueAsNumber : resolutionPixels[selected];
+    const fields = resolutionForm.elements;
+    const estimate = 12 * (pixels / resolutionPixels["1080p"]) ** 0.75 * Math.sqrt(Number(fields.fps.value) / 60);
+    fields.bitrate.value = Math.max(1, Math.round(estimate * Number(button.dataset.bitrateMultiplier)));
+  });
+}
 for (const field of [resolutionWidth, resolutionHeight]) {
   field.addEventListener("input", () => resolutionWidth.setCustomValidity(""));
 }
@@ -149,8 +178,9 @@ resolutionForm.addEventListener("submit", (event) => {
   const quality = {
     fps: fields.fps.value,
     bitrate: fields.bitrate.value,
+    codec: fields.codec.value,
     transport: fields.transport.value,
-    hdr: fields.hdr.checked,
+    hdr: !fields.hdr.disabled && fields.hdr.checked,
   };
   streamQualities.set(id, quality);
   try {

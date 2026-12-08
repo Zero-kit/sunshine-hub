@@ -53,7 +53,6 @@ export class VideoElementRenderer implements TrackVideoRenderer, VideoRenderer {
 
         return {
             environmentSupported: supported,
-            supportedVideoCodecs: supported ? detectCodecs() : emptyVideoCodecs()
         }
     }
 

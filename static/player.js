@@ -619,6 +619,16 @@ document.addEventListener("fullscreenchange", async () => {
   } catch {}
 });
 element("player-retry").addEventListener("click", () => location.reload());
+const retryH264 = element("player-retry-h264");
+const selectedCodec = params.get("videoCodec");
+retryH264.hidden = !["auto", "h265", "av1"].includes(selectedCodec);
+retryH264.addEventListener("click", () => {
+  const url = new URL(location.href);
+  url.searchParams.set("videoCodec", "h264");
+  url.searchParams.set("hdr", "false");
+  if (selectedCodec === "av1") url.searchParams.set("dataTransport", "auto");
+  location.replace(url.href);
+});
 controls.addEventListener("focusin", releaseInput);
 
 // Keep the upstream player for media, input and advanced controls. Show its
@@ -652,7 +662,7 @@ function paint(state, message, help) {
   }
   if (message) element("player-message").textContent = message;
   if (help) element("player-help").textContent = help;
-  element("player-retry").hidden = state !== "error";
+  element("player-recovery").hidden = state !== "error";
   diagnostic.hidden = state !== "error";
   updateCursor();
 }

@@ -98,6 +98,17 @@ function ms(value) {
   return (value > 0 && value < 1 ? "<1" : Math.round(value)) + " ms";
 }
 
+const codecNames = new Map([
+  ["H264", "H.264"],
+  ["H264HIGH8444", "H.264 4:4:4"],
+  ["H265", "H.265"],
+  ["H265MAIN10", "H.265 Main 10"],
+  ["H265REXT8444", "H.265 4:4:4"],
+  ["H265REXT10444", "H.265 Main 10 4:4:4"],
+  ["AV1MAIN8", "AV1"],
+  ["AV1MAIN10", "AV1 Main 10"],
+]);
+
 export function networkReadout(stats, protocol, received) {
   const resolution = String(stats.resolution || "").match(/Width: (\d+), Height: (\d+)(?:, Fps: (\d+))?/);
   const targetFps = Number(resolution?.[3]);
@@ -111,9 +122,10 @@ export function networkReadout(stats, protocol, received) {
   if (!received && measured(stats.currentFps)) metrics.unshift(["浏览器视频帧率", Math.round(stats.currentFps) + " 帧/秒"]);
 
   const variation = ms(stats.hostToRelayRttVarianceMs);
+  const codec = typeof stats.codec === "string" ? stats.codec.toUpperCase() : "";
   const detail = [
     protocol,
-    typeof stats.codec === "string" ? stats.codec.toUpperCase() : "",
+    codecNames.get(codec) ?? codec,
     Number(resolution?.[1]) > 0 && Number(resolution?.[2]) > 0 ? resolution[1] + " × " + resolution[2] : "",
     targetFps > 0 ? "目标 " + targetFps + " 帧/秒" : "",
   ].filter(Boolean).join(" · ");

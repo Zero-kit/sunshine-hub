@@ -12,6 +12,19 @@ import { StatValue } from "../stats"
 import { TrackVideoRenderer } from "../video/index"
 import { generateControlPacketConfig, IControlStream, Transport, TransportConnectData, TransportOptions, TransportShutdown } from "./index"
 
+function rtpVideoFormat(codec?: RTCRtpCodec): keyof VideoFormats | undefined {
+    const profile = codec?.sdpFmtpLine ?? ""
+    switch (codec?.mimeType?.toLowerCase()) {
+        case "video/h264":
+            return /(?:^|;)\s*profile-level-id=f4/i.test(profile) ? "h264High8444" : "h264"
+        case "video/h265":
+        case "video/hevc":
+            return /(?:^|;)\s*profile-id=2(?:\s*;|$)/i.test(profile) ? "h265Main10" : "h265"
+        case "video/av1":
+            return /(?:^|;)\s*profile=2(?:\s*;|$)/i.test(profile) ? "av1High8444" : "av1Main8"
+    }
+}
+
 export class WebRTCTransport implements Transport {
 
     readonly implementationName: string = "webrtc"
@@ -339,26 +352,31 @@ export class WebRTCTransport implements Transport {
     }
 
     private async findOutCodec(): Promise<keyof VideoFormats> {
-        let tries = 0
-
-        while (true) {
-            const stats = await this.peer.getStats()
-            for (const [_key, value] of stats) {
-                // Video Stream
-                if ("type" in value && "kind" in value
-                    && value.type == "inbound-rtp" && value.kind == "video"
-                ) {
-
+        for (let attempt = 0; attempt < 10; attempt++) {
+            const stats = await this.peer.getStats().catch(() => null)
+            if (!stats) break
+            for (const [, value] of stats) {
+                if (value.type === "inbound-rtp" && value.kind === "video") {
+                    const format = rtpVideoFormat(stats.get(value.codecId))
+                    if (format) return format
                 }
-            }
-            tries += 1
-            if (tries > 10) {
-                this.logger?.debug(`failed to determine codec using stats after ${tries} tries, assuming h264`)
-                return "h264"
             }
 
             await wait(100)
         }
+
+        // Some browsers expose RTP stats only after attaching the video track.
+        const receiver = this.peer.getReceivers().find(receiver => receiver.track.kind === "video")
+        const preferred = this.sdpOfferOptions?.preferredCodecs
+        for (const codec of receiver?.getParameters().codecs ?? []) {
+            const format = rtpVideoFormat(codec)
+            if (format && (!preferred || preferred[format])) return format
+        }
+        if (preferred && !preferred.h264 && (preferred.h265 || preferred.h265Main10)) {
+            return preferred.h265 ? "h265" : "h265Main10"
+        }
+        if (preferred?.av1Main8 && !preferred.h264 && !preferred.h265) return "av1Main8"
+        return "h264"
     }
 
     private lastTotalDecodeTime = 0
@@ -378,6 +396,12 @@ export class WebRTCTransport implements Transport {
             if ("type" in value && "kind" in value
                 && value.type == "inbound-rtp" && value.kind == "video"
             ) {
+                const codec = stats.get(value.codecId)
+                const format = rtpVideoFormat(codec)
+                if (format) {
+                    out.codec = format
+                    out.codecSdpFmtpLine = codec.sdpFmtpLine
+                }
                 out.resolution = `Width: ${value?.frameWidth}, Height: ${value?.frameHeight}`
 
                 out.framesDecoded = value?.framesDecoded
@@ -402,13 +426,6 @@ export class WebRTCTransport implements Transport {
 
                 out.currentFps = value?.framesPerSecond
             }
-            if ("type" in value && "mimeType" in value && typeof value.mimeType == "string"
-                && value.type == "codec" && value.mimeType.startsWith("video/")
-            ) {
-                out.codec = value.mimeType.substring(6)
-                out.codecSdpFmtpLine = value?.sdpFmtpLine
-            }
-
             // Audio Stream
         }
 

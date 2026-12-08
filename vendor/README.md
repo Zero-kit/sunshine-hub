@@ -7,7 +7,7 @@ Sunshine Hub 的 Docker 镜像从下列目录构建网关。两份上游均采�
 | Moonlight Web Stream | [v3.0.2 · cb3de88](https://github.com/MrCreativ3001/moonlight-web-stream/tree/cb3de8864b12b43f7904967e64c24392a7fc44f2) | [moonlight-web-stream](moonlight-web-stream/) | [LICENSE](moonlight-web-stream/LICENSE) |
 | Moonlight Common Rust | [62bf857](https://github.com/MrCreativ3001/moonlight-common-rust/tree/62bf8579166fd2e934b23924b2765114ab5c18e6) | [moonlight-common-rust](moonlight-common-rust/) | [LICENSE](moonlight-common-rust/LICENSE) |
 
-Hub 于 2026-12-08 将网关的 Rust 与 WebAssembly 构建指向本地 Moonlight Common Rust，并修正了 GameStream HTTP 请求中的 IPv6 地址格式。网页网关将 GameStream 401 转为配对修复状态，Hub 据此显示重新配对入口。WebRTC 通过可靠的按键通道发送 Esc 的按下与松开事件。WebSocket 的 H.264 播放器从整帧识别 IDR，缺少 IDR 时向主机请求新的关键帧。源码保留了当前构建所需的 Rust、网页和绑定文件，网关使用 Moonlight Common 的 Rust 串流实现。
+Hub 于 2026-12-08 将网关的 Rust 与 WebAssembly 构建指向本地 Moonlight Common Rust，并修正了 GameStream HTTP 请求中的 IPv6 地址格式。网页网关将 GameStream 401 转为配对修复状态，Hub 据此显示重新配对入口。WebRTC 通过可靠的按键通道发送 Esc 的按下与松开事件。WebSocket 的 H.264 播放器从整帧识别 IDR，缺少 IDR 时向主机请求新的关键帧。编码协商会核对浏览器能力、Sunshine 的编码能力和 HDR 设置。Rust 串流实现可通过 GameStream 请求 AV1，并由网关通过 WebRTC 发送。源码保留了当前构建所需的 Rust、网页和绑定文件。
 
 在仓库根目录运行 `docker build -t sunshine-hub:local .` 即可构建。Dockerfile 会编译 Rust 网关、生成 WebAssembly 和浏览器资源。构建需要可用的基础镜像、Cargo 和 npm 依赖源。发布镜像的源标签和 Git 提交可用于查找匹配的源码。
 

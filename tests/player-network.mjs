@@ -47,7 +47,7 @@ test("keeps receive measurements separate from requested frame rate and the two 
       ["浏览器 ↔ 网关", "12 ms"],
       ["网关 ↔ Sunshine", "7 ms"],
     ],
-    detail: "WebSocket · H264 · 1920 × 1080 · 目标 60 帧/秒",
+    detail: "WebSocket · H.264 · 1920 × 1080 · 目标 60 帧/秒",
     variation: "2 ms",
   });
 });
@@ -62,6 +62,10 @@ test("omits metrics the transport did not report", () => {
     detail: "WebRTC",
     variation: null,
   });
+});
+
+test("shows the received HEVC profile in the network overlay", () => {
+  assert.equal(networkReadout({ codec: "h265Main10" }, "WebRTC", null).detail, "WebRTC · H.265 Main 10");
 });
 
 test("discards an old connection's late reply and samples the replacement transport", async () => {

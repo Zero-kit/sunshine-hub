@@ -3,11 +3,11 @@ use moonlight_common::{
     stream::{
         MoonlightStreamSettings,
         proto::control::packet::{ControlPacketConfig, RawControlPacketType},
-        video::VideoFormats,
+        video::{ServerCodecModeSupport, VideoFormats, select_video_format},
     },
 };
 
-use crate::api::bindings::StreamPermissions;
+use crate::{api::bindings::StreamPermissions, app::AppError};
 
 pub mod web_socket;
 pub mod webrtc;
@@ -62,5 +62,47 @@ pub fn apply_role_restrictions(
 
     if !allow_hdr {
         settings.hdr = false;
+    }
+}
+
+pub fn ensure_video_format(
+    host: ServerCodecModeSupport,
+    settings: &MoonlightStreamSettings,
+) -> Result<(), AppError> {
+    select_video_format(settings.supported_video_formats, host, settings.hdr)
+        .map(|_| ())
+        .ok_or(AppError::StreamCodecNotSupported)
+}
+
+#[cfg(test)]
+mod tests {
+    use moonlight_common::stream::{proto::sdp::server::ServerSdp, video::VideoFormat};
+
+    use super::*;
+
+    #[test]
+    fn selects_only_profiles_shared_by_sunshine_and_the_browser() {
+        let browser = VideoFormats::AV1_MAIN8 | VideoFormats::H265_MAIN10 | VideoFormats::H264;
+        let host = ServerCodecModeSupport::AV1_MAIN8 | ServerCodecModeSupport::HEVC_MAIN10;
+        assert_eq!(
+            select_video_format(browser, host, false),
+            Some(VideoFormat::Av1Main8)
+        );
+        assert_eq!(
+            select_video_format(browser, host, true),
+            Some(VideoFormat::H265Main10)
+        );
+        assert_eq!(
+            select_video_format(browser, ServerCodecModeSupport::empty(), false),
+            Some(VideoFormat::H264)
+        );
+        assert_eq!(select_video_format(VideoFormats::H265, host, false), None);
+    }
+
+    #[test]
+    fn reads_av1_from_the_sunshine_rtsp_offer() {
+        let sdp = "v=0\r\na=rtpmap:98 AV1/90000\r\n".parse().unwrap();
+        let codecs = ServerSdp::parse(sdp).unwrap().video_formats;
+        assert!(codecs.intersects(VideoFormats::MASK_AV1));
     }
 }

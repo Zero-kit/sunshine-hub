@@ -80,16 +80,7 @@ function getVideoCodecHint(settings: Settings): VideoFormats {
         videoCodecHint = allVideoCodecs()
     }
 
-    if (isFirefox()) {
-        videoCodecHint.av1Main8 = false
-        videoCodecHint.av1Main10 = false
-    }
-
     return videoCodecHint
-}
-
-function isFirefox(): boolean {
-    return navigator.userAgent.includes("Firefox/")
 }
 
 const WEBRTC_CONNECT_TIMEOUT_MS = 15000
@@ -225,7 +216,7 @@ export class Stream implements Component {
             hdr: this.settings.hdr,
             localAudioPlayMode: this.settings.playAudioLocal,
             microphone: this.settings.microphone,
-            supportedCodecs: dataCodecs,
+            supportedCodecs: andVideoCodecs(dataCodecs, codecHint),
             preferredCodecs: codecHint,
         }
     }
@@ -319,6 +310,14 @@ export class Stream implements Component {
         const options = await this.createTransportOptions()
         if (!options) {
             return null
+        }
+        options.supportedCodecs.av1Main8 = false
+        options.supportedCodecs.av1Main10 = false
+        options.supportedCodecs.av1High8444 = false
+        options.supportedCodecs.av1High10444 = false
+        if (!hasAnyCodec(options.supportedCodecs)) {
+            this.debugLog("No browser decoder for the selected WebSocket video codec", { type: "ifErrorDescription" })
+            return "failednoconnect"
         }
 
         const transport = new WebSocketTransport(this.api, this.logger)

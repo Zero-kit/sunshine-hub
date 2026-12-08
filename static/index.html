@@ -182,6 +182,19 @@
             </select>
           </label>
           <label>码率（Mbps）<input name="bitrate" type="number" min="1" max="1000" placeholder="默认"></label>
+          <div class="stream-bitrate-presets" role="group" aria-label="码率快捷设置">
+            <button class="secondary" type="button" data-bitrate-multiplier="0.65">省带宽</button>
+            <button class="secondary" type="button" data-bitrate-multiplier="1">均衡</button>
+            <button class="secondary" type="button" data-bitrate-multiplier="1.6">高画质</button>
+          </div>
+          <label>视频编码
+            <select name="codec" aria-describedby="stream-codec-hint">
+              <option value="auto">自动协商</option>
+              <option value="h264">H.264（兼容）</option>
+              <option value="h265">H.265（HEVC）</option>
+              <option value="av1">AV1</option>
+            </select>
+          </label>
           <label>传输方式
             <select name="transport">
               <option value="">自动</option>
@@ -189,7 +202,8 @@
               <option value="websocket">WebSocket</option>
             </select>
           </label>
-          <label class="option-switch">请求 HDR<input name="hdr" type="checkbox" role="switch" class="form-switch"></label>
+          <p id="stream-codec-hint" hidden></p>
+          <label class="option-switch" title="HDR 支持 H.265 或自动协商">请求 HDR<input name="hdr" type="checkbox" role="switch" class="form-switch"></label>
         </fieldset>
       </details>
       <button class="primary submit" type="submit">保存画质</button>

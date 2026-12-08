@@ -88,7 +88,11 @@ dialog fieldset { min-width: 0; padding: 0; margin: 0; border: 0; display: grid;
 dialog .resolution-custom { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .stream-quality summary { color: var(--muted); font-size: .875rem; cursor: pointer; }
 .stream-quality fieldset { margin-top: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
+#stream-codec-hint { grid-column: 1 / -1; margin: 0; }
+.stream-bitrate-presets { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 6px; }
+.stream-bitrate-presets button { flex: 1 1 auto; min-height: 32px; padding: 5px 9px; font-size: .8125rem; }
 .stream-quality .option-switch { display: flex; align-items: center; justify-content: space-between; min-height: 42px; padding: 0 11px; border: 1px solid var(--input-line); border-radius: 8px; background: var(--panel-deep); cursor: pointer; }
+.stream-quality .option-switch:has(:disabled) { opacity: .6; cursor: default; }
 .settings-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .danger { color: var(--error); }
 #settings-rebind[hidden], #settings-confirm[hidden] { display: none; }

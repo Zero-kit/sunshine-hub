@@ -143,6 +143,38 @@ impl VideoFormat {
     }
 }
 
+/// Select the highest priority profile advertised by both ends.
+pub fn select_video_format(
+    formats: VideoFormats,
+    host: ServerCodecModeSupport,
+    hdr: bool,
+) -> Option<VideoFormat> {
+    use ServerCodecModeSupport as Host;
+    use VideoFormat::*;
+
+    // H.264 is the baseline on hosts that predate codec capability flags.
+    let host = host | Host::H264;
+    [
+        (Av1High10_444, Host::AV1_HIGH10_444),
+        (Av1Main10, Host::AV1_MAIN10),
+        (Av1High8_444, Host::AV1_HIGH8_444),
+        (Av1Main8, Host::AV1_MAIN8),
+        (H265Rext10_444, Host::HEVC_REXT10_444),
+        (H265Main10, Host::HEVC_MAIN10),
+        (H265Rext8_444, Host::HEVC_REXT8_444),
+        (H265, Host::HEVC),
+        (H264High8_444, Host::H264_HIGH8_444),
+        (H264, Host::H264),
+    ]
+    .into_iter()
+    .find(|(format, capability)| {
+        host.contains(*capability)
+            && format.contained_in(formats)
+            && format.contained_in(VideoFormats::MASK_10BIT) == hdr
+    })
+    .map(|(format, _)| format)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct VideoSetup {
     pub format: VideoFormat,

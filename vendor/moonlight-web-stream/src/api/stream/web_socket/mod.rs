@@ -6,7 +6,7 @@ use crate::api::{
         WebSocketClientboundMessage, WebSocketServerboundMessage, WebSocketStreamResponse,
     },
     stream::{
-        PACKET_SIZE, apply_role_restrictions,
+        PACKET_SIZE, apply_role_restrictions, ensure_video_format,
         web_socket::delay_controller::{DelayController, DelayState},
     },
 };
@@ -196,6 +196,9 @@ async fn handle_ws(
     let server_version = host.version().await?;
     let gfe_version = host.gfe_version().await?;
     let server_codec_mode_support = host.server_codec_mode_support().await?;
+    // The WebSocket browser decoder path supports AVC and HEVC.
+    settings.supported_video_formats.remove(VideoFormats::MASK_AV1);
+    ensure_video_format(server_codec_mode_support, &settings)?;
     settings.adjust_for_server(server_version, &gfe_version, server_codec_mode_support)?;
 
     // encryption

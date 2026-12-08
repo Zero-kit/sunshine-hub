@@ -80,7 +80,11 @@ impl ServerSdp {
                 // https://github.com/LizardByte/Sunshine/blob/7228c2553c393739c3387d5a152c9b255be2328f/src/rtsp.cpp#L793
                 // https://github.com/moonlight-stream/moonlight-common-c/blob/b126e481a195fdc7152d211def17190e3434bcce/src/RtspConnection.c#L1091
                 parsed.video_formats |= VideoFormats::MASK_H265;
-            } else if attribute.key == "AV1/90000" {
+            } else if attribute.key == "rtpmap"
+                && attribute.value.as_deref()
+                    .and_then(|value| value.split_ascii_whitespace().nth(1))
+                    .is_some_and(|codec| codec.eq_ignore_ascii_case("AV1/90000"))
+            {
                 // If the server supports AV1
                 // See
                 // https://github.com/LizardByte/Sunshine/blob/7228c2553c393739c3387d5a152c9b255be2328f/src/rtsp.cpp#L797
