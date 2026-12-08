@@ -182,6 +182,7 @@ impl StreamApp {
         host: &PublicHost,
         options: LaunchOptions,
         pages: &StreamPages,
+        log_checkpoint: Option<String>,
     ) -> ApiResult<Response> {
         let Self {
             gateway_host,
@@ -189,7 +190,7 @@ impl StreamApp {
             ..
         } = self;
         let launch = pages
-            .issue(&host.id, app_id)
+            .issue(&host.id, app_id, log_checkpoint)
             .await
             .map_err(ApiError::internal)?;
         let url = format!(

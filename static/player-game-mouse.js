@@ -175,24 +175,34 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
 
 export function automaticCursorState(now = () => performance.now()) {
   let lastMode = null;
+  let lastSampleAt = null;
   let missingSince = null;
   let waitForDesktopSampleAfter = null;
 
-  function update(mode, checkedAt = now()) {
-    if (checkedAt !== null && (mode === "game" || mode === "desktop")) {
+  function update(mode, checkedAt = now(), sampleAt = null) {
+    const time = now();
+    const expired = missingSince !== null && time - missingSince >= CURSOR_LOSS_GRACE_MS;
+    const older = sampleAt !== null && lastSampleAt !== null && sampleAt < lastSampleAt;
+    // A successful lookup can return the same Windows observation. Require new
+    // evidence before recapturing after a gap, even if that lookup is recent.
+    const repeated = sampleAt !== null && sampleAt === lastSampleAt;
+    const waitingForNewSample = missingSince !== null && repeated && (mode === "game" || expired);
+    if (checkedAt !== null && !older && !waitingForNewSample && (mode === "game" || mode === "desktop")) {
       lastMode = mode;
+      if (sampleAt !== null) lastSampleAt = sampleAt;
       missingSince = null;
       if (mode === "game" || (waitForDesktopSampleAfter !== null && checkedAt >= waitForDesktopSampleAfter)) {
         waitForDesktopSampleAfter = null;
       }
       return lastMode;
     }
-    missingSince ??= now();
-    return now() - missingSince >= CURSOR_LOSS_GRACE_MS ? "unavailable" : lastMode;
+    missingSince ??= time;
+    return expired ? "unavailable" : lastMode;
   }
 
   function reset() {
     lastMode = null;
+    lastSampleAt = null;
     missingSince = null;
     waitForDesktopSampleAfter = null;
   }

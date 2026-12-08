@@ -124,6 +124,7 @@ impl Settings {
             settings.pairing_file(),
             settings.automatic_mouse_file(),
             settings.web_stream_file(),
+            settings.stream_pages_file(),
             settings.gateway_state_file(),
             settings.access_file(),
         ];
@@ -151,6 +152,10 @@ impl Settings {
 
     pub fn web_stream_file(&self) -> PathBuf {
         sibling(&self.path, "web-stream-hosts.json")
+    }
+
+    pub fn stream_pages_file(&self) -> PathBuf {
+        sibling(&self.path, "web-stream-sessions.json")
     }
 
     pub fn gateway_state_file(&self) -> PathBuf {

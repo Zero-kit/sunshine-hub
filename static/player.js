@@ -330,11 +330,20 @@ function restoreCursor() {
   lastPointer = null;
   streamKeyActivated = false;
   streamClickActivated = false;
+  controls.removeAttribute("data-edge-hover");
   updateCursor();
 }
 window.addEventListener("pointermove", (event) => {
   if (event.pointerType !== "mouse") return;
   lastPointer = { target: event.target, clientX: event.clientX, clientY: event.clientY };
+  // Detect the top edge without placing a hit target over the video.
+  const nearEdge = streamReady && menu.hidden && !document.pointerLockElement && !remoteMouseButtons.size &&
+    (toggle.contains(event.target) || (event.buttons === 0 && event.clientY < 52 &&
+      Math.abs(event.clientX - window.innerWidth / 2) < 72));
+  if (nearEdge !== controls.hasAttribute("data-edge-hover")) {
+    controls.toggleAttribute("data-edge-hover", nearEdge);
+    lastPointer.target = document.elementFromPoint(event.clientX, event.clientY);
+  }
   updateCursor();
   if (automaticMouse && automaticMode === "game") tryAutomaticGameMouse();
 }, { capture: true, passive: true });
@@ -441,6 +450,7 @@ function setControls(open) {
     releaseInput();
     syncInputSettings();
   } else {
+    controls.removeAttribute("data-edge-hover");
     advanced.open = false;
     for (const sync of dropdowns.values()) sync();
   }
@@ -688,14 +698,18 @@ function bindPlayer() {
   if (app && app !== previousApp) {
     previousApp = app;
     const getContainedRect = app.getStreamRect.bind(app);
-    // The gateway uses this rectangle for mouse and touch coordinates. In fill
-    // mode the pixels occupy the whole element, including outside the fitted box.
+    // The gateway maps input through this rectangle. For cover, include the
+    // cropped parts so the visible edges map to the correct remote positions.
     app.getStreamRect = () => {
-      if (streamReady && document.body.dataset.videoFit === "fill") {
-        const video = streamRoot.querySelector(".video-stream");
-        if (video) return video.getBoundingClientRect();
-      }
-      return getContainedRect();
+      const contained = getContainedRect();
+      if (document.body.dataset.videoFit !== "cover" || contained.width <= 0 || contained.height <= 0) return contained;
+      const viewport = streamRoot.querySelector(".video-stream")?.getBoundingClientRect();
+      if (!viewport || viewport.width <= 0 || viewport.height <= 0) return contained;
+      const scale = Math.max(viewport.width / contained.width, viewport.height / contained.height);
+      const width = contained.width * scale;
+      const height = contained.height * scale;
+      return new DOMRect(viewport.x + (viewport.width - width) / 2,
+        viewport.y + (viewport.height - height) / 2, width, height);
     };
     // Register after the gateway's own lock listener so its desktop-mode reset
     // runs before we restore the selected Hub mode.
@@ -788,6 +802,7 @@ function tryAutomaticGameMouse() {
   // stays still, so the player may have no current pointer coordinates.
   if (game && stable && !localMouseButtons.size && !remoteMouseButtons.size &&
       streamReady && !document.pointerLockElement && document.hasFocus() && !document.hidden &&
+      !controls.hasAttribute("data-edge-hover") &&
       menu.hidden && !interactive(document.activeElement) && overlay.classList.contains("modal-disabled") &&
       (overStream || (streamKeyActivated && !lastPointer))) {
     game.arm();
@@ -805,7 +820,8 @@ function followCursorState(status, requestedAt) {
   // Use the browser's request clock as a lower bound without synchronizing clocks.
   const age = status?.checked_before_request_ms;
   const checkedAt = Number.isFinite(age) && age >= 0 ? requestedAt - age : null;
-  const next = automaticCursor.update(status?.mode, checkedAt);
+  const sampleAt = Number.isSafeInteger(status?.sample_at) ? status.sample_at : null;
+  const next = automaticCursor.update(status?.mode, checkedAt, sampleAt);
   if (!next) return;
   const previous = automaticMode;
   automaticMode = next;

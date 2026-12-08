@@ -87,6 +87,11 @@ class Fixture(BaseHTTPRequestHandler):
                                  **self.server.stream_config})
         if self.path == "/api/clients/list":
             return self.respond({"named_certs": self.server.clients})
+        if self.path == "/api/logs":
+            if getattr(self.server, "stream_log_failures", 0) > 0:
+                self.server.stream_log_failures -= 1
+                return self.respond(b"", 503)
+            return self.respond(getattr(self.server, "stream_log", b""))
         if self.path != "/api/pin":
             return self.respond({}, 404)
         rows = [{"id": PAIR_ID, "name": "Moonlight fixture", "address": "10.0.0.2"},
@@ -701,8 +706,36 @@ def verify_sunshine_setup(binary, directory):
                 assert status == 200 and detected["auto_networks"] and detected["configured_networks"] == []
                 assert "127.0.0.1/32" not in detected["networks"]
                 assert request(port, "/api/hosts", auth)[1]["hosts"][0]["id"] == HOST_ID
+
+                # Keep an old tab across a Hub restart. The in-flight gateway
+                # stream ID is process-local, so cleanup must use the log proof.
+                assert request(port, "/api/discovery", auth, body={
+                    **preferences, "auto_networks": False, "networks": ["127.0.0.1"],
+                })[0] == 200
+                assert request(port, "/api/hosts", auth, body={"address": "127.0.0.1"})[0] == 200
+                discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+                discovery.current_game = 456
+                sunshine.clients[:] = [{"enabled": True, "uuid": REPLACEMENT_CLIENT_ID}]
+                sunshine.stream_log = b"[2026-01-01 13:00:00.000]: Info: Sunshine version: fixture\n"
+                status, headers, response = request(port, f"/watch/desktop/{HOST_ID}?app=456", auth, raw_response=True)
+                assert status == 303, (status, response)
+                status, page_html = request(port, headers["Location"], auth)
+                assert status == 200
+                page = re.search(rb'data-stream-page="([0-9a-f]{32})"', page_html)[1].decode()
+                assert request(port, "/api/stream-pages/touch", auth, body={"page": page, "connected": True})[0] == 200
+                sunshine.stream_log += (
+                    b"[2026-01-01 13:00:01.000]: Info: New streaming session started [active sessions: 1]\n"
+                    b"[2026-01-01 13:00:02.000]: Info: CLIENT CONNECTED\n"
+                )
+                ends_before_restart = sum(path == "/api/apps/close" for _, path, _ in sunshine.requests)
             with hub([binary], env, port):
                 assert request(port, "/api/hosts", auth)[1]["hosts"][0]["web_stream"]
+                assert discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+                sunshine.stream_log += b"[2026-01-01 13:00:03.000]: Info: CLIENT DISCONNECTED\n"
+                assert request(port, "/api/stream-pages/leave", auth, body={"page": page, "connected": True})[0] == 200
+                wait_for(lambda: sum(path == "/api/apps/close" for _, path, _ in sunshine.requests) == ends_before_restart + 1,
+                         wait_seconds=9)
+                wait_for(lambda: request(port, "/api/hosts", auth)[1]["hosts"][0]["state"] == "free", wait_seconds=9)
     print("Sunshine first-run setup and management checks passed.")
 
 
@@ -895,16 +928,43 @@ def verify_page_close(port, auth, sunshine, discovery, gateway):
 
     discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
     sunshine.clients.append({"enabled": True})
-    leave(open_page(launch(app=456)))
+    sunshine.stream_log = b"[2026-01-01 12:00:00.000]: Info: Sunshine version: fixture\n"
+    shared = open_page(launch(app=456))
+    sunshine.stream_log += (
+        b"[2026-01-01 12:00:01.000]: Info: New streaming session started [active sessions: 1]\n"
+        b"[2026-01-01 12:00:02.000]: Info: CLIENT CONNECTED\n"
+        b"[2026-01-01 12:00:03.000]: Info: CLIENT DISCONNECTED\n"
+        b"[2026-01-01 12:00:04.000]: Info: New streaming session started [active sessions: 1]\n"
+        b"[2026-01-01 12:00:05.000]: Info: CLIENT CONNECTED\n"
+    )
+    leave(shared)
     wait_for(lambda: host_record().get("stream_cleanup") == "retained", wait_seconds=8)
-    assert host_record()["stream_cleanup_reason"] == "multiple_clients"
+    assert host_record()["stream_cleanup_reason"] == "clients_active"
     assert ends_issued() == initial + 3 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
 
+    sunshine.stream_log += b"[2026-01-01 12:00:06.000]: Info: CLIENT DISCONNECTED\n"
+    shared = open_page(launch(app=456))
+    sunshine.stream_log += (
+        b"[2026-01-01 12:00:07.000]: Info: New streaming session started [active sessions: 1]\n"
+        b"[2026-01-01 12:00:08.000]: Info: CLIENT CONNECTED\n"
+        b"[2026-01-01 12:00:09.000]: Info: New streaming session started [active sessions: 2]\n"
+        b"[2026-01-01 12:00:10.000]: Info: CLIENT CONNECTED\n"
+        b"[2026-01-01 12:00:11.000]: Info: CLIENT DISCONNECTED\n"
+        b"[2026-01-01 12:00:12.000]: Info: CLIENT DISCONNECTED\n"
+    )
+    sunshine.stream_log_failures = 1
+    leave(shared)
+    wait_for(lambda: host_record().get("stream_cleanup") == "retrying", wait_seconds=8)
+    assert ends_issued() == initial + 3
+    wait_for(lambda: ends_issued() == initial + 4, wait_seconds=8)
+    wait_for(lambda: host_record()["state"] == "free" and "stream_cleanup" not in host_record())
+
     # A different certificate can have the same display name as the gateway.
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
     sunshine.clients[:] = [{**sunshine.clients[0], "uuid": "85d86d0c-7e4e-4d6c-9624-dacdfb05a039"}]
     leave(open_page(launch(app=456)))
     wait_for(lambda: host_record().get("stream_cleanup_reason") == "client_unverified", wait_seconds=8)
-    assert ends_issued() == initial + 3 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+    assert ends_issued() == initial + 4 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
 
 
 def verify_gateway_address_change(port, auth, gateway, mappings):
@@ -1002,15 +1062,16 @@ def verify_automatic_mouse(port, auth, sunshine, discovery, directory):
     wait_for(lambda: request(port, player, auth)[1]["checked_before_request_ms"] is not None)
     report("desktop", now + 1)
     wait_for(lambda: request(port, player, auth)[1]["mode"] == "desktop")
+    assert request(port, player, auth)[1]["sample_at"] == now + 1
     sunshine.cursor_browse_failed = True
     wait_for(lambda: request(port, player, auth)[1] == {
-        "enabled": True, "mode": "desktop", "checked_before_request_ms": None})
+        "enabled": True, "mode": "desktop", "sample_at": now + 1, "checked_before_request_ms": None})
     sunshine.cursor_browse_failed = False
     wait_for(lambda: request(port, player, auth)[1]["checked_before_request_ms"] is not None)
     report("game", now)
     time.sleep(.15)
     assert request(port, player, auth)[1] == {
-        "enabled": True, "mode": "desktop", "checked_before_request_ms": None}
+        "enabled": True, "mode": "desktop", "sample_at": now + 1, "checked_before_request_ms": None}
     assert request(port, endpoint, auth, body={"enabled": False}) == (
         200, {"enabled": False, "mode": None})
     assert not sunshine.apps[0]["detached"] and not sunshine.apps[0]["prep-cmd"]

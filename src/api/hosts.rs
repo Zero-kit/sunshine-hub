@@ -200,6 +200,7 @@ pub(super) async fn route(
                     .forget(id.clone(), app.settings.config.sunshine.get(&id).cloned())
                     .await?;
                 discovery.remove(&id).await.map_err(ApiError::internal)?;
+                app.stream_pages.forget(&id).await;
                 if let Some(gateway) = &app.gateway {
                     gateway.forget(&id).await?;
                 }

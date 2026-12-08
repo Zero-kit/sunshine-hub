@@ -527,10 +527,12 @@ impl Discovery {
     }
 
     pub async fn running_app(&self, host: &PublicHost) -> Option<u64> {
-        self.confirmed_info(host)
-            .await
-            .filter(|info| info.state == "busy")
-            .and_then(|info| info.currentgame)
+        let info = self.confirmed_info(host).await?;
+        match info.state.as_str() {
+            "free" => Some(0),
+            "busy" => info.currentgame,
+            _ => None,
+        }
     }
 
     pub async fn refresh_host(self: &Arc<Self>, host: &PublicHost) -> Option<String> {

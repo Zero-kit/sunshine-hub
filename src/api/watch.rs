@@ -1,9 +1,9 @@
 use super::{ApiError, ApiResult, App, CSS, JS, asset, header_value, json_body, missing, ok};
 use crate::{
     access::SessionLease,
-    discovery::Discovery,
-    management,
-    stream_pages::{CONFIRM_CLOSE_WAIT, CleanupStatus, RetainedReason, Target},
+    discovery::{Discovery, PublicHost},
+    management::{self, StreamActivity},
+    stream_pages::{CONFIRM_CLOSE_WAIT, CleanupStatus, RetainedReason, Target, WatchedSession},
     web_stream,
 };
 use axum::{body::Body, extract::Request, response::Response};
@@ -217,7 +217,16 @@ async fn launch(
             eprintln!("无法为网页串流准备自动鼠标：{error}");
         }
     }
-    selected.redirect(&host, options, &app.stream_pages).await
+    let log_checkpoint = tokio::time::timeout(
+        Duration::from_secs(2),
+        management::stream_log_checkpoint(&app.pairing, &host),
+    )
+    .await
+    .ok()
+    .flatten();
+    selected
+        .redirect(&host, options, &app.stream_pages, log_checkpoint)
+        .await
 }
 
 fn launch_error(id: &str, error: ApiError) -> Response {
@@ -252,6 +261,12 @@ fn launch_error(id: &str, error: ApiError) -> Response {
         )
         .replace("__HUB_LAUNCH_MESSAGE__", &message);
     super::response(error.status, super::HTML, Body::from(page))
+}
+
+enum CleanupDecision {
+    Close,
+    Retry(RetainedReason),
+    Retain(RetainedReason),
 }
 
 impl App {
@@ -298,43 +313,37 @@ impl App {
         host_id: String,
         management_guard: OwnedMutexGuard<()>,
     ) {
-        let Some(target) = self
+        let Some(session) = self
             .stream_pages
             .claim_cleanup(&host_id, Instant::now())
             .await
         else {
             return;
         };
+        let target = &session.target;
         let Some(host) = discovery.get(&target.host) else {
+            self.stream_pages.finish_cleanup(&target.host).await;
             self.stream_pages
                 .retain_session(&target.host, RetainedReason::SessionUnconfirmed);
             return;
         };
-        let retained = match management::paired_clients(&self.pairing, &host).await {
-            Ok(clients) => {
-                let mut enabled = clients.iter().filter(|client| client.enabled);
-                match (enabled.next(), enabled.next()) {
-                    (_, Some(_)) => Some(RetainedReason::MultipleClients),
-                    (Some(client), None)
-                        if client.uuid.as_deref().is_some_and(|uuid| {
-                            self.gateway
-                                .as_ref()
-                                .is_some_and(|gateway| gateway.owns_client(&target.host, uuid))
-                        }) =>
-                    {
-                        (discovery.running_app(&host).await != Some(u64::from(target.app)))
-                            .then_some(RetainedReason::SessionUnconfirmed)
-                    }
-                    (Some(_), None) => Some(RetainedReason::ClientUnverified),
-                    _ => Some(RetainedReason::ClientsUnconfirmed),
-                }
-            }
-            Err(_) => Some(RetainedReason::ClientsUnconfirmed),
-        };
-        if let Some(reason) = retained {
-            self.stream_pages.retain_session(&target.host, reason);
-            drop(management_guard);
+        let decision = self.cleanup_decision(&discovery, &host, &session).await;
+        if matches!(decision, CleanupDecision::Retry(_))
+            && self.stream_pages.retry_cleanup(&target.host).await
+        {
+            return;
+        }
+        let saved = self.stream_pages.finish_cleanup(&target.host).await;
+        if let CleanupDecision::Retry(reason) | CleanupDecision::Retain(reason) = decision {
+            // Publish the reason after refreshing the host. An old "free"
+            // record would otherwise clear the reason while refresh is in flight.
             discovery.refresh_host(&host).await;
+            self.stream_pages.retain_session(&target.host, reason);
+            return;
+        }
+        if !saved {
+            self.stream_pages
+                .set_cleanup_status(&target.host, CleanupStatus::Failed);
             return;
         }
         let result = management::end_session(&self.pairing, &host).await;
@@ -352,10 +361,54 @@ impl App {
             return;
         }
         // Sunshine can accept the close before its serverinfo changes to free.
+        let host_id = target.host.clone();
         tokio::spawn(async move {
-            discovery
-                .wait_for_idle(&target.host, CONFIRM_CLOSE_WAIT)
-                .await;
+            discovery.wait_for_idle(&host_id, CONFIRM_CLOSE_WAIT).await;
         });
+    }
+
+    async fn cleanup_decision(
+        &self,
+        discovery: &Discovery,
+        host: &PublicHost,
+        session: &WatchedSession,
+    ) -> CleanupDecision {
+        use CleanupDecision::*;
+        let Ok(clients) = management::paired_clients(&self.pairing, host).await else {
+            return Retry(RetainedReason::ClientsUnconfirmed);
+        };
+        let enabled: Vec<_> = clients.iter().filter(|client| client.enabled).collect();
+        if enabled.is_empty() {
+            return Retain(RetainedReason::ClientsUnconfirmed);
+        }
+        let verified = self.gateway.as_ref().is_some_and(|gateway| {
+            enabled
+                .iter()
+                .filter_map(|client| client.uuid.as_deref())
+                .any(|uuid| gateway.owns_client(&host.id, uuid))
+        });
+        if !verified {
+            return Retain(RetainedReason::ClientUnverified);
+        }
+        let Some(app_id) = discovery.running_app(host).await else {
+            return Retry(RetainedReason::SessionUnconfirmed);
+        };
+        if app_id == 0 || app_id != u64::from(session.target.app) {
+            return Retain(RetainedReason::SessionUnconfirmed);
+        }
+        if enabled.len() == 1 && !session.recovered {
+            return Close;
+        }
+        // Read the latest log just before requesting close. Sunshine does not
+        // provide an atomic check-and-close operation for idle applications.
+        let Some(checkpoint) = session.log_checkpoint.as_deref() else {
+            return Retain(RetainedReason::ActivityUnconfirmed);
+        };
+        match management::stream_activity_since(&self.pairing, host, checkpoint).await {
+            Ok(StreamActivity::Idle) => Close,
+            Ok(StreamActivity::Active) => Retain(RetainedReason::ClientsActive),
+            Ok(StreamActivity::Unconfirmed) => Retain(RetainedReason::ActivityUnconfirmed),
+            Err(_) => Retry(RetainedReason::ActivityUnconfirmed),
+        }
     }
 }

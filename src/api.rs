@@ -140,6 +140,11 @@ impl App {
             .transpose()?;
         let pairing = Arc::new(Pairing::load(&settings.config, settings.pairing_file())?);
         let automatic_mouse = AutomaticMouse::load(settings.automatic_mouse_file())?;
+        let stream_pages = if gateway.is_some() {
+            StreamPages::load(settings.stream_pages_file())
+        } else {
+            StreamPages::default()
+        };
         let discovery = if settings.first_run {
             None
         } else {
@@ -155,7 +160,7 @@ impl App {
             pairing,
             host_locks: Default::default(),
             discovery_settings_lock: Mutex::new(()),
-            stream_pages: StreamPages::default(),
+            stream_pages,
             restarts: Mutex::default(),
             automatic_mouse,
             access,

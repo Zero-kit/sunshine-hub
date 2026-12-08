@@ -171,6 +171,98 @@ pub async fn paired_clients(pairing: &Pairing, host: &PublicHost) -> ApiResult<V
         .map_err(|_| ApiError::upstream("Sunshine 未返回可识别的配对客户端列表"))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamLogEvent {
+    ServerStarted,
+    AppStarted,
+    SessionStarted(Option<u32>),
+    Connected,
+    Disconnected,
+}
+
+fn stream_log_event(line: &str) -> Option<StreamLogEvent> {
+    use StreamLogEvent::*;
+    let (timestamp, message) = line.strip_prefix('[')?.split_once("]: Info: ")?;
+    if timestamp.len() != 23 {
+        return None;
+    }
+    match message {
+        "CLIENT CONNECTED" => Some(Connected),
+        "CLIENT DISCONNECTED" => Some(Disconnected),
+        message if message.starts_with("New streaming session started") => Some(SessionStarted(
+            message
+                .strip_prefix("New streaming session started [active sessions: ")
+                .and_then(|count| count.strip_suffix(']'))
+                .and_then(|count| count.parse().ok()),
+        )),
+        message if message.starts_with("Sunshine version:") => Some(ServerStarted),
+        message if message.starts_with("Executing [") => Some(AppStarted),
+        _ => None,
+    }
+}
+
+pub async fn stream_log_checkpoint(pairing: &Pairing, host: &PublicHost) -> Option<String> {
+    let log = pairing.management_log(host).await.ok()?;
+    std::str::from_utf8(&log)
+        .ok()?
+        .lines()
+        .rev()
+        .find(|line| stream_log_event(line).is_some())
+        .map(str::to_owned)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StreamActivity {
+    Idle,
+    Active,
+    Unconfirmed,
+}
+
+pub async fn stream_activity_since(
+    pairing: &Pairing,
+    host: &PublicHost,
+    checkpoint: &str,
+) -> ApiResult<StreamActivity> {
+    let log = pairing.management_log(host).await?;
+    let log = std::str::from_utf8(&log).map_err(|_| ApiError::upstream("Sunshine 日志编码无效"))?;
+    if !log.ends_with('\n') {
+        return Err(ApiError::upstream("Sunshine 日志响应不完整"));
+    }
+    Ok(stream_log_activity(log, checkpoint))
+}
+
+fn stream_log_activity(log: &str, checkpoint: &str) -> StreamActivity {
+    use StreamLogEvent::*;
+    let mut lines = log.lines();
+    if !lines.any(|line| line == checkpoint) {
+        return StreamActivity::Unconfirmed;
+    }
+    // Count only sessions in a continuous sequence anchored by a start that
+    // Sunshine reported as the sole session. Every later count must agree.
+    let mut counts: Option<(u32, u32)> = None;
+    for event in lines.filter_map(stream_log_event) {
+        counts = match (counts, event) {
+            (_, ServerStarted) => return StreamActivity::Unconfirmed,
+            (_, SessionStarted(Some(1))) => Some((1, 1)),
+            (Some((active, pending)), SessionStarted(Some(reported)))
+                if active.checked_add(1) == Some(reported) =>
+            {
+                Some((reported, pending + 1))
+            }
+            (Some((active, pending)), Connected) if pending > 0 => Some((active, pending - 1)),
+            (Some((active, pending)), Disconnected) if active > pending => {
+                Some((active - 1, pending))
+            }
+            _ => None,
+        };
+    }
+    match counts {
+        Some((0, 0)) => StreamActivity::Idle,
+        Some(_) => StreamActivity::Active,
+        None => StreamActivity::Unconfirmed,
+    }
+}
+
 fn revision(value: &impl serde::Serialize) -> String {
     hex::encode(Sha256::digest(
         serde_json::to_vec(value).expect("Sunshine JSON can be serialized"),
@@ -191,5 +283,38 @@ fn success(result: Value) -> ApiResult<Value> {
         Ok(json!({"ok": true}))
     } else {
         Err(ApiError::upstream("Sunshine 未确认管理操作成功"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{StreamActivity, stream_log_activity};
+
+    #[test]
+    fn requires_a_complete_single_client_cycle_after_the_checkpoint() {
+        let checkpoint = "[2026-01-01 12:00:00.000]: Info: Sunshine version: fixture";
+        let log = format!(
+            "{checkpoint}\n{}",
+            concat!(
+                "[2026-01-01 12:00:01.000]: Info: New streaming session started [active sessions: 1]\n",
+                "[2026-01-01 12:00:02.000]: Info: CLIENT CONNECTED\n",
+                "[2026-01-01 12:00:03.000]: Info: CLIENT DISCONNECTED\n",
+            )
+        );
+        assert_eq!(stream_log_activity(&log, checkpoint), StreamActivity::Idle);
+        assert_eq!(
+            stream_log_activity(&log, log.lines().last().unwrap()),
+            StreamActivity::Unconfirmed
+        );
+        assert_eq!(
+            stream_log_activity(&log.replace("sessions: 1", "sessions: 2"), checkpoint),
+            StreamActivity::Unconfirmed
+        );
+        let restarted =
+            format!("{log}[2026-01-01 12:00:04.000]: Info: Sunshine version: fixture\n");
+        assert_eq!(
+            stream_log_activity(&restarted, checkpoint),
+            StreamActivity::Unconfirmed
+        );
     }
 }

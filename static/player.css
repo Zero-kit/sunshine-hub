@@ -22,13 +22,14 @@ body.hub-player::before { content: none; }
   max-width: none;
   max-height: none;
   object-fit: contain;
+  object-position: center;
 }
 .hub-player:has(.stream-keyboard-simulated:not([hidden]), .stream-keyboard-native textarea:focus) #root .video-stream {
   top: var(--stream-video-middle, 50%);
   height: var(--stream-video-height, 100vh);
   max-height: 100dvh;
 }
-.hub-player[data-video-fit="fill"] #root .video-stream { object-fit: fill; }
+.hub-player[data-video-fit="cover"] #root .video-stream { object-fit: cover; }
 
 /* The gateway injects its theme after this stylesheet. Keep Hub colors local. */
 .hub-player :where(#hub-player-controls, #player-network-panel, #player-wait, #player-mouse-feedback, #modal-parent, #notification-list) {
@@ -125,7 +126,12 @@ body.hub-player::before { content: none; }
   box-shadow: 0 3px 14px #0006;
   transition: opacity .15s;
 }
-[data-player-state="ready"] #player-toggle[aria-expanded="false"]:not(:hover, :focus-visible) { opacity: .68; }
+@media (hover: hover) and (pointer: fine) {
+  [data-player-state="ready"] #hub-player-controls:not([data-edge-hover]) #player-toggle[aria-expanded="false"]:not(:focus-visible) {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   #hub-player-controls #player-toggle { transition: none; }
 }

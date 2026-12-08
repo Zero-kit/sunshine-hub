@@ -77,6 +77,7 @@ impl Sample {
                         .as_millis()
                 });
         json!({"enabled": true, "mode": report.map(|(_, mode)| mode),
+            "sample_at": report.map(|(time, _)| time),
             "checked_before_request_ms": checked_before_request_ms})
     }
 }

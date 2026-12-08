@@ -87,7 +87,7 @@ export class MediaSourceDecoder implements DataVideoRenderer {
     }
 
     async setup(setup: VideoRendererSetup): Promise<void> {
-        this.logger?.debug("The stream may experience increased latency, as modern browser APIs are not currently supported.", { type: "informError" })
+        this.logger?.debug("Video playback is using Media Source Extensions. Buffering may increase latency.")
 
         this.base.setUrl(this.url)
 
