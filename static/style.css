@@ -88,7 +88,7 @@ dialog fieldset { min-width: 0; padding: 0; margin: 0; border: 0; display: grid;
 dialog .resolution-custom { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .stream-quality summary { color: var(--muted); font-size: .875rem; cursor: pointer; }
 .stream-quality fieldset { margin-top: 10px; grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: end; }
-dialog .option-check { display: flex; align-items: center; min-height: 42px; }
+.stream-quality .option-switch { display: flex; align-items: center; justify-content: space-between; min-height: 42px; padding: 0 11px; border: 1px solid var(--input-line); border-radius: 8px; background: var(--panel-deep); cursor: pointer; }
 .settings-actions { display: flex; gap: 8px; flex-wrap: wrap; }
 .danger { color: var(--error); }
 #settings-rebind[hidden], #settings-confirm[hidden] { display: none; }
@@ -109,11 +109,11 @@ dialog input[type="checkbox"] { width: auto; min-height: 0; margin: 0 4px 0 0; a
 .discovery-section .discovery-option { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 14px; padding: 12px 14px; cursor: pointer; font-weight: 600; }
 .discovery-option small, .discovery-networks small { display: block; color: var(--muted); font-size: .8rem; line-height: 1.45; font-weight: 400; }
 .discovery-option small { margin-top: 3px; }
-input.discovery-switch[type="checkbox"] { appearance: none; display: block; width: 38px; height: 22px; min-height: 22px; padding: 2px; margin: 0; border: 1px solid var(--input-line); border-radius: 999px; background: var(--panel-deep); cursor: pointer; }
-.discovery-switch::before { content: ""; display: block; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); }
-input.discovery-switch:checked[type="checkbox"] { background: var(--accent); border-color: var(--accent); }
-.discovery-switch:checked::before { transform: translateX(16px); background: var(--accent-text); }
-.discovery-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+input.form-switch[type="checkbox"] { appearance: none; display: block; flex: none; width: 38px; height: 22px; min-height: 22px; padding: 2px; margin: 0; border: 1px solid var(--input-line); border-radius: 999px; background: var(--panel-deep); cursor: pointer; }
+.form-switch::before { content: ""; display: block; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); }
+input.form-switch:checked[type="checkbox"] { background: var(--accent); border-color: var(--accent); }
+.form-switch:checked::before { transform: translateX(16px); background: var(--accent-text); }
+.form-switch:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
 .discovery-interface { padding: 10px 14px; font-weight: 600; }
 .discovery-ranges { padding: 10px 14px; }
 .discovery-ranges p { color: var(--muted); font-size: .8rem; line-height: 1.45; }

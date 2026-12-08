@@ -5,6 +5,7 @@ export function escapeInput({ tap, hold, delay = 700 }) {
   let started = null;
   let timer;
   let swallowRelease = false;
+  let fallbackPressed = false;
 
   function cancel() {
     clearTimeout(timer);
@@ -12,6 +13,19 @@ export function escapeInput({ tap, hold, delay = 700 }) {
   }
 
   function handle(event, { focused, browserOwnsEscape = false }) {
+    if (event.key === "F8") {
+      if (event.type === "keyup") {
+        const handled = fallbackPressed;
+        fallbackPressed = false;
+        return handled;
+      }
+      if (event.repeat) return fallbackPressed;
+      fallbackPressed = focused && browserOwnsEscape &&
+        !event.shiftKey && !event.ctrlKey && !event.metaKey && !event.altKey;
+      if (!fallbackPressed) return false;
+      tap();
+      return true;
+    }
     if (event.key !== "Escape") return false;
     const capture = focused && !browserOwnsEscape;
     if (event.type === "keydown") {

@@ -263,11 +263,11 @@ impl App {
             loop {
                 timer.tick().await;
                 let Some(app) = app.upgrade() else { break };
-                for (page, stream) in app.stream_pages.expired_rtc(Instant::now()).await {
+                for (page, stream, leaving) in app.stream_pages.expired_rtc(Instant::now()).await {
                     let app = app.clone();
                     tokio::spawn(async move {
                         if let Some(gateway) = &app.gateway {
-                            if gateway.rtc_closed(stream).await {
+                            if gateway.reap_rtc(stream, leaving).await {
                                 app.stream_pages.finish_rtc(&page, stream).await;
                             }
                         }

@@ -56,6 +56,19 @@ test("Escape repeats after a native pointer unlock never become a remote Escape"
   assert.deepEqual(events, ["remote"]);
 });
 
+test("F8 sends a single remote Escape only while the browser controls Escape", () => {
+  const events = [];
+  const keys = escapeInput({ tap: () => events.push("remote"), hold: () => events.push("local") });
+  const f8 = (type, options = {}) => ({ type, key: "F8", ...options });
+  assert.equal(keys.handle(f8("keydown"), stream), false);
+  assert.equal(keys.handle(f8("keyup"), stream), false);
+  assert.equal(keys.handle(f8("keydown", { shiftKey: true }), browser), false);
+  assert.equal(keys.handle(f8("keydown"), browser), true);
+  assert.equal(keys.handle(f8("keydown", { repeat: true }), browser), true);
+  assert.equal(keys.handle(f8("keyup"), outside), true);
+  assert.deepEqual(events, ["remote"]);
+});
+
 function recorder(client, host) {
   const events = [];
   const input = shortcutInput((type, event) => events.push([type, event.code, Boolean(event.ctrlKey), Boolean(event.metaKey)]));

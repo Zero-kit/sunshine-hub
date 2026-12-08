@@ -28,6 +28,7 @@ PAIR_ID = "0123456789abcdef0123456789abcdef"
 GATEWAY_PAIR_ID = "1123456789abcdef0123456789abcdef"
 GATEWAY_CLIENT_ID = "27aa1285-78dc-4db1-bf45-f2dfd7ca3f4a"
 REPAIRED_CLIENT_ID = "289732e6-e076-4b39-a821-80c7dfcf0c12"
+REPLACEMENT_CLIENT_ID = "4b4245e8-fd14-4c9e-87da-e61384521778"
 WEB_PAIR = f"/api/hosts/{HOST_ID}/web-stream/pair"
 WEB_APPS = f"/api/hosts/{HOST_ID}/web-stream/apps"
 PAIR_PATH = f"/api/hosts/{HOST_ID}/pairings"
@@ -131,7 +132,8 @@ class Fixture(BaseHTTPRequestHandler):
         if body.get("pairing_id") == GATEWAY_PAIR_ID:
             approved = body.get("pin") == "0007" and self.server.gateway_request
             if approved:
-                identity = GATEWAY_CLIENT_ID if self.server.gateway_add_count == 1 else REPAIRED_CLIENT_ID
+                identity = (GATEWAY_CLIENT_ID, REPAIRED_CLIENT_ID, REPLACEMENT_CLIENT_ID)[
+                    self.server.gateway_add_count - 1]
                 self.server.clients.append({"uuid": identity, "name": body["name"], "enabled": True})
                 self.server.gateway_request = False
                 self.server.gateway_approved.set()
@@ -166,10 +168,16 @@ class GatewayFixture(Fixture):
             return self.respond(json.dumps({"hosts": hosts}).encode() + b"\n")
         if route == "/watch/api/host":
             host_id = int(parse_qs(urlsplit(self.path).query)["host_id"][0])
+            if host_id not in self.server.addresses:
+                return self.respond(b"host not found", 404)
+            if host_id == getattr(self.server, "rejected_host", None):
+                return self.respond({"code": "gateway_pairing_required"}, 409)
             return self.respond({"host": self.detail(host_id)})
         if route == "/watch/api/role":
             return self.respond({"role": "fixture"}) if self.server.ready else self.respond({}, 503)
         if route == "/watch/api/apps":
+            if getattr(self.server, "reject_apps", False):
+                return self.respond({"code": "gateway_pairing_required"}, 409)
             return self.respond({"apps": [{"title": "Desktop", "app_id": 123},
                                           {"title": "Fixture Game", "app_id": 456}]})
         if route == "/watch/api/host/stream/web_socket":
@@ -200,7 +208,8 @@ class GatewayFixture(Fixture):
             if getattr(self.server, "fail_add", False):
                 return self.respond({}, 503)
             assert body == {"address": "127.0.0.1", "http_port": 47989}
-            assert body["address"] not in self.server.addresses.values()
+            assert all(address != body["address"] or host_id == getattr(self.server, "rejected_host", None)
+                       for host_id, address in self.server.addresses.items())
             host_id = len(self.server.addresses) + 1
             self.server.addresses[host_id] = body["address"]
             self.server.sunshine.gateway_add_count = host_id
@@ -229,6 +238,15 @@ class GatewayFixture(Fixture):
         self.server.rtc_checked.set()
         if self.server.rtc_live:
             return self.respond(b"", 204)
+        self.respond(b"stream not found", 404)
+
+    def do_DELETE(self):
+        assert self.path == "/watch/api/host/stream/webrtc/42"
+        assert self.headers["X-Hub-Stream-" + "a" * 48] == "Hub-Web"
+        if self.server.rtc_live:
+            self.server.rtc_stopped.set()
+            self.server.rtc_live = False
+            return self.respond(b"", 200)
         self.respond(b"stream not found", 404)
 
 class SunshineTLS(ThreadingHTTPServer):
@@ -595,6 +613,7 @@ def verify_sunshine_setup(binary, directory):
             gateway.addresses, gateway.sunshine = {}, sunshine
             gateway.ready = False
             gateway.rtc_checked = threading.Event()
+            gateway.rtc_stopped = threading.Event()
             sunshine.gateway_approved = threading.Event()
             config.write_text(json.dumps({"bind": "127.0.0.1", "port": port,
                                           "networks": ["127.0.0.1/32"], "scan": False, "mdns": False,
@@ -669,6 +688,7 @@ def verify_sunshine_setup(binary, directory):
                 verify_management(port, auth, sunshine, discovery)
                 verify_page_close(port, auth, sunshine, discovery, gateway)
                 verify_gateway_address_change(port, auth, gateway, mappings)
+                verify_gateway_pairing_rejected(port, auth, gateway, mappings)
                 preferences = {"scan": False, "mdns": False, "networks": ["127.0.0.2"]}
                 assert request(port, "/api/discovery", auth, body=preferences)[0] == 200
                 hosts = request(port, "/api/hosts", auth)[1]["hosts"]
@@ -861,7 +881,8 @@ def verify_page_close(port, auth, sunshine, discovery, gateway):
                 assert request(port, rtc_path, body={"sdp": "fixture"}, headers=session)[0] == 201
                 leave(socket_page)
                 leave(rtc_page)
-                assert gateway.rtc_checked.wait(3)
+                assert gateway.rtc_stopped.wait(3)
+                assert not gateway.rtc_checked.is_set()
                 time.sleep(5.4)
                 assert ends_issued() == initial + 2 and "stream_cleanup" not in host_record()
                 conn.sock.shutdown(socket.SHUT_RDWR)
@@ -907,6 +928,31 @@ def verify_gateway_address_change(port, auth, gateway, mappings):
     assert json.loads(mappings.read_text())[HOST_ID] == {"gateway_id": 2, "client_id": REPAIRED_CLIENT_ID}
     status, headers, _ = request(port, launch, auth, raw_response=True)
     assert status == 303 and parse_qs(urlsplit(headers["Location"]).query)["hostId"] == ["2"]
+
+
+def verify_gateway_pairing_rejected(port, auth, gateway, mappings):
+    launch = f"/watch/desktop/{HOST_ID}?app=456"
+    address = gateway.addresses.pop(2)
+    try:
+        assert request(port, WEB_APPS, auth)[1]["code"] == "gateway_host_unavailable"
+    finally:
+        gateway.addresses[2] = address
+
+    gateway.reject_apps = True
+    try:
+        status, error = request(port, WEB_APPS, auth)
+        assert status == 409 and error["code"] == "gateway_pairing_required"
+    finally:
+        gateway.reject_apps = False
+
+    gateway.rejected_host = 2
+    assert request(port, WEB_APPS, auth)[1]["code"] == "gateway_pairing_required"
+    status, _, page = request(port, launch, auth, headers={"Accept": "text/html"}, raw_response=True)
+    assert status == 409 and '修复网页串流配对'.encode() in page
+    assert request(port, WEB_PAIR, auth, body={}) == (200, {"ok": True})
+    assert json.loads(mappings.read_text())[HOST_ID] == {"gateway_id": 3, "client_id": REPLACEMENT_CLIENT_ID}
+    status, headers, _ = request(port, launch, auth, raw_response=True)
+    assert status == 303 and parse_qs(urlsplit(headers["Location"]).query)["hostId"] == ["3"]
 
 
 def verify_automatic_mouse(port, auth, sunshine, discovery, directory):

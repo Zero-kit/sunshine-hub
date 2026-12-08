@@ -109,22 +109,27 @@ impl Gateway {
         }
     }
 
-    pub async fn rtc_closed(&self, stream: u32) -> bool {
-        // In Moonlight Web Stream v3, an empty trickle request checks the session
-        // without adding an ICE candidate. Only its explicit closed reply is conclusive.
+    pub async fn reap_rtc(&self, stream: u32, leaving: bool) -> bool {
         let budget = Duration::from_secs(2);
         timeout(budget, async {
             let path = format!("{WATCH}/api/host/stream/webrtc/{stream}");
             let request = wire::request(self.config.address(), &path)
-                .method(Method::PATCH)
-                .header(&self.config.auth_header, IDENTITY)
-                .header(header::CONTENT_TYPE, "application/trickle-ice-sdpfrag")
-                .body(Full::default())
-                .map_err(ApiError::internal)?;
+                .header(&self.config.auth_header, IDENTITY);
+            // A leave event can stop its own gateway transport. A missed heartbeat
+            // only permits a liveness check because the browser may still be playing.
+            let request = if leaving {
+                request.method(Method::DELETE)
+            } else {
+                request
+                    .method(Method::PATCH)
+                    .header(header::CONTENT_TYPE, "application/trickle-ice-sdpfrag")
+            };
+            let request = request.body(Full::default()).map_err(ApiError::internal)?;
             let (status, body) =
                 wire::exchange(self.config.connect().await?, request, budget, 1024)
                     .await
                     .map_err(ApiError::internal)?;
+            // Acceptance of DELETE does not mean the stream has finished closing.
             Ok::<_, ApiError>(
                 status == StatusCode::NOT_FOUND && body.as_ref() == b"stream not found",
             )

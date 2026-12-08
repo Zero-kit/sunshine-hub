@@ -9,6 +9,18 @@ import { DataVideoRenderer, UrlVideoRenderer, VideoDecodeUnit, VideoRendererSetu
 
 // auto download an mp4 file containing all data until a media source error occured, testing only
 const DEBUG_FILE = false
+const MAX_DROPPED_FRAMES = 60
+const IDR_REQUEST_INTERVAL_MS = 250
+
+function hasH264Idr(data: Uint8Array): boolean {
+    // The three-byte pattern also matches the tail of a four-byte start code.
+    for (let i = 0; i + 4 < data.length; i++) {
+        if (data[i] === 0 && data[i + 1] === 0 && data[i + 2] === 1 && h264NalType(data[i + 3]) === 5) {
+            return true
+        }
+    }
+    return false
+}
 
 export class MediaSourceDecoder implements DataVideoRenderer {
     static readonly pipeName = "MediaSourceDecoder"
@@ -130,9 +142,23 @@ export class MediaSourceDecoder implements DataVideoRenderer {
     private waitForIdrUpdateEnd = true
 
     private droppedFrames = 0
+    private lastIdrRequest = -Infinity
 
     submitDecodeUnit(unit: VideoDecodeUnit): void {
         if (this.errored) {
+            return
+        }
+
+        const isKeyframe = unit.type === "key"
+        // An access unit can start with an AUD and still contain an IDR slice.
+        // Skip a mislabeled unit before it can update the translator's config.
+        if (isKeyframe && !hasH264Idr(unit.data)) {
+            this.needIdr = true
+            this.droppedFrames = MAX_DROPPED_FRAMES + 1
+            return
+        }
+        if (this.needIdr && !isKeyframe) {
+            this.droppedFrames += 1
             return
         }
 
@@ -192,14 +218,10 @@ export class MediaSourceDecoder implements DataVideoRenderer {
             this.waitForIdrUpdateEnd = true
             this.droppedFrames = 0
         } else {
-            if (unit.type == "key") {
+            if (isKeyframe) {
                 this.needIdr = false
                 this.waitForIdrUpdateEnd = true
-            }
-
-            if (this.needIdr) {
-                this.droppedFrames += 1
-                return
+                this.droppedFrames = 0
             }
 
             this.sequenceNumber += 1
@@ -210,7 +232,7 @@ export class MediaSourceDecoder implements DataVideoRenderer {
                 this.sequenceNumber,
                 (this.sequenceNumber - 1) * this.frameDuration,
                 this.frameDuration,
-                unit.type == "key",
+                isKeyframe,
                 chunk
             )
             segment.flip()
@@ -279,7 +301,7 @@ export class MediaSourceDecoder implements DataVideoRenderer {
             this.needIdr = true
 
             // This will request an idr
-            this.droppedFrames = 100
+            this.droppedFrames = MAX_DROPPED_FRAMES + 1
         }
 
         if (!this.sourceBuffer.updating) {
@@ -309,11 +331,13 @@ export class MediaSourceDecoder implements DataVideoRenderer {
     pollRequestIdr(): boolean {
         let requestIdr = false
 
-        if (this.droppedFrames > 60) {
+        const now = performance.now()
+        if (this.droppedFrames > MAX_DROPPED_FRAMES && now - this.lastIdrRequest >= IDR_REQUEST_INTERVAL_MS) {
             requestIdr = true
 
-            console.debug(`Requesting idr because too many frames were dropped`)
+            console.debug("Requesting a new H.264 IDR frame")
             this.droppedFrames = 0
+            this.lastIdrRequest = now
         }
 
         if ("pollRequestIdr" in this.base && typeof this.base.pollRequestIdr == "function") {
@@ -511,10 +535,6 @@ function putVideoFrameSegment(
     frame: Uint8Array
 ) {
     // https://github.com/moq-dev/moq/blob/bdbeb615e69ba6426fa8fd67acb500cb203a9b13/js/hang/src/container/cmaf/encode.ts#L942-L1062
-
-    if (isKeyframe && h264NalType(frame[4]) != 5) {
-        throw "tried to submit non idr as a keyframe"
-    }
 
     const moofPosition = buffer.getPosition()
     let dataOffsetPosition = -1

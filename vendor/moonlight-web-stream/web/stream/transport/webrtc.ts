@@ -611,6 +611,18 @@ class WebRtcControlStream implements IControlStream {
                 this.sendKeysCompact()
                 break
             case ClientInputEvent_Tags.Keyboard:
+                // An immediate Esc tap can disappear when the lossy, unordered
+                // key-state channel delivers the release before the press.
+                if (input.inner.keyCode === StreamKeys.VK_ESCAPE) {
+                    this.trySendOn(this.keys, new ControlPacket.Keyboard({
+                        action: input.inner.action,
+                        flags: input.inner.flags,
+                        keyCode: input.inner.keyCode,
+                        modifiers: input.inner.modifiers,
+                        zero: 0,
+                    }))
+                    break
+                }
                 if (input.inner.action == KeyAction.Down) {
                     this.currentPressedKeys.add(input.inner.keyCode)
                 } else {

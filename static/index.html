@@ -97,7 +97,7 @@
       <div class="dialog-heading"><h2 id="discovery-title">发现设置</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
       <fieldset disabled>
         <section class="discovery-section" aria-label="扫描范围">
-          <label class="discovery-option"><span>自动识别局域网<small>随 Hub 所在网络更新扫描范围。</small></span><input name="auto_networks" type="checkbox" role="switch" class="discovery-switch"></label>
+          <label class="discovery-option"><span>自动识别局域网<small>随 Hub 所在网络更新扫描范围。</small></span><input name="auto_networks" type="checkbox" role="switch" class="form-switch"></label>
           <label id="scan-interface-field" class="discovery-interface">扫描网卡
             <select name="scan_interface"><option value="">所有可用网卡</option></select>
           </label>
@@ -115,8 +115,8 @@
           </details>
         </section>
         <section class="discovery-section" aria-label="发现方式">
-          <label class="discovery-option"><span>局域网广播<small>通过 mDNS 发现上线的主机。</small></span><input name="mdns" type="checkbox" role="switch" class="discovery-switch"></label>
-          <label class="discovery-option"><span>定时扫描<small>每分钟检查一次扫描范围。</small></span><input name="scan" type="checkbox" role="switch" class="discovery-switch"></label>
+          <label class="discovery-option"><span>局域网广播<small>通过 mDNS 发现上线的主机。</small></span><input name="mdns" type="checkbox" role="switch" class="form-switch"></label>
+          <label class="discovery-option"><span>定时扫描<small>每分钟检查一次扫描范围。</small></span><input name="scan" type="checkbox" role="switch" class="form-switch"></label>
         </section>
         <div class="discovery-footer">
           <p class="form-message" role="status"></p>
@@ -189,7 +189,7 @@
               <option value="websocket">WebSocket</option>
             </select>
           </label>
-          <label class="option-check"><input name="hdr" type="checkbox"> 请求 HDR</label>
+          <label class="option-switch">请求 HDR<input name="hdr" type="checkbox" role="switch" class="form-switch"></label>
         </fieldset>
       </details>
       <button class="primary submit" type="submit">保存画质</button>

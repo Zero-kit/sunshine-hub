@@ -10,8 +10,8 @@ use tokio::sync::Mutex;
 const CLOSE_GRACE: Duration = Duration::from_secs(5);
 const PAGE_LIFETIME: Duration = Duration::from_secs(2 * 60);
 const LAUNCH_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
-const CLEANUP_LIFETIME: Duration = Duration::from_secs(90);
 const RTC_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+const RTC_LEAVE_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 pub const CONFIRM_CLOSE_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Serialize)]
@@ -124,17 +124,17 @@ fn token() -> Result<String> {
 
 impl StreamPages {
     pub fn cleanup_status(&self, host: &str, busy: bool) -> Option<Cleanup> {
-        let statuses = self
+        let mut statuses = self
             .cleanup
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         let &(cleanup, since) = statuses.get(host)?;
-        if since.elapsed() >= CLEANUP_LIFETIME {
-            return None;
-        }
         match cleanup.status {
             CleanupStatus::Waiting | CleanupStatus::Ending => Some(cleanup),
-            _ if !busy => None,
+            _ if !busy => {
+                statuses.remove(host);
+                None
+            }
             CleanupStatus::Requested if since.elapsed() >= CONFIRM_CLOSE_WAIT => Some(Cleanup {
                 status: CleanupStatus::Retained,
                 reason: Some(RetainedReason::StillBusy),
@@ -168,7 +168,6 @@ impl StreamPages {
             .cleanup
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        statuses.retain(|_, (_, since)| since.elapsed() < CLEANUP_LIFETIME);
         statuses.insert(host.to_owned(), (cleanup, Instant::now()));
     }
 
@@ -255,7 +254,7 @@ impl StreamPages {
         }
     }
 
-    pub async fn expired_rtc(&self, now: Instant) -> Vec<(String, u32)> {
+    pub async fn expired_rtc(&self, now: Instant) -> Vec<(String, u32, bool)> {
         let mut state = self.state.lock().await;
         state
             .pages
@@ -265,8 +264,13 @@ impl StreamPages {
                 if page.until > now || *next_check > now {
                     return None;
                 }
-                *next_check = now + RTC_CHECK_INTERVAL;
-                Some((id.clone(), *stream))
+                *next_check = now
+                    + if page.leaving {
+                        RTC_LEAVE_CHECK_INTERVAL
+                    } else {
+                        RTC_CHECK_INTERVAL
+                    };
+                Some((id.clone(), *stream, page.leaving))
             })
             .collect()
     }
@@ -345,6 +349,28 @@ impl StreamPages {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retains_cleanup_reason_until_the_host_is_idle() {
+        let pages = StreamPages::default();
+        pages.retain_session("test-host", RetainedReason::MultipleClients);
+        pages
+            .cleanup
+            .lock()
+            .unwrap()
+            .get_mut("test-host")
+            .unwrap()
+            .1 = Instant::now() - Duration::from_secs(120);
+        assert!(matches!(
+            pages.cleanup_status("test-host", true),
+            Some(Cleanup {
+                reason: Some(RetainedReason::MultipleClients),
+                ..
+            })
+        ));
+        assert!(pages.cleanup_status("test-host", false).is_none());
+        assert!(pages.cleanup_status("test-host", true).is_none());
+    }
 
     #[tokio::test]
     async fn expired_game_page_triggers_cleanup_without_a_leave_request() -> Result<()> {

@@ -158,6 +158,9 @@ impl ResponseError for AppError {
             Self::BadRequest => HttpResponse::new(StatusCode::BAD_REQUEST),
             Self::WebRTCSdp(error) => HttpResponse::new(StatusCode::BAD_REQUEST)
                 .set_body(BoxBody::new(format!("{error}"))),
+            Self::Moonlight(moonlight_common::error::Error::StatusCode { code: 401, .. }) => {
+                HttpResponse::Conflict().json(serde_json::json!({"code": "gateway_pairing_required"}))
+            }
             Self::Moonlight(_) => HttpResponse::new(StatusCode::INTERNAL_SERVER_ERROR),
             Self::WebRTC(_) => HttpResponse::new(StatusCode::INTERNAL_SERVER_ERROR),
             Self::Io(_) => HttpResponse::new(StatusCode::INTERNAL_SERVER_ERROR),

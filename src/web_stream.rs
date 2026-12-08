@@ -322,8 +322,7 @@ impl WebStreamConfig {
         }
         let info = self
             .get_json(&format!("{WATCH}/api/host?host_id={gateway_host}"))
-            .await
-            .map_err(|error| error.with_code("gateway_unavailable"))?;
+            .await?;
         if gateway_address_changed(&info["host"], host) {
             return Err(
                 ApiError::conflict("Sunshine 地址已变化，请修复网页串流配对")
@@ -344,8 +343,7 @@ impl WebStreamConfig {
 
         let data = self
             .get_json(&format!("{WATCH}/api/apps?host_id={gateway_host}"))
-            .await
-            .map_err(|error| error.with_code("gateway_unavailable"))?;
+            .await?;
         let rows = data["apps"].as_array().ok_or_else(gateway_unavailable)?;
         let apps: Vec<_> = rows
             .iter()
@@ -373,8 +371,24 @@ impl WebStreamConfig {
         let (status, bytes) = wire::exchange(self.connect().await?, request, IO_TIMEOUT, 262_144)
             .await
             .map_err(|_| gateway_unavailable())?;
+        if status == StatusCode::CONFLICT
+            && serde_json::from_slice::<Value>(&bytes)
+                .is_ok_and(|error| error["code"] == "gateway_pairing_required")
+        {
+            return Err(
+                ApiError::conflict("Sunshine 拒绝了网页串流的配对证书，请重新配对")
+                    .with_code("gateway_pairing_required"),
+            );
+        }
+        if status == StatusCode::NOT_FOUND && bytes.as_ref() == b"host not found" {
+            return Err(
+                ApiError::conflict("找不到这台主机的网页串流配对，请重新配对")
+                    .with_code("gateway_host_unavailable"),
+            );
+        }
         if status != StatusCode::OK {
-            return Err(ApiError::upstream("串流网关无法读取 Sunshine 主机或应用"));
+            return Err(ApiError::upstream("串流网关无法读取 Sunshine 主机或应用")
+                .with_code("gateway_unavailable"));
         }
         serde_json::from_slice(&bytes).map_err(|_| gateway_unavailable())
     }
@@ -592,6 +606,7 @@ fn allowed(method: &Method, path: &str) -> bool {
 
 fn gateway_unavailable() -> ApiError {
     ApiError::upstream("无法连接本机 Web 串流网关，请确认 Moonlight Web 正在运行")
+        .with_code("gateway_unavailable")
 }
 
 fn gateway_address_changed(detail: &Value, host: &PublicHost) -> bool {

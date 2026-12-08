@@ -175,14 +175,12 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
 
 export function automaticCursorState(now = () => performance.now()) {
   let lastMode = null;
-  let sawGameMode = false;
   let missingSince = null;
   let waitForDesktopSampleAfter = null;
 
   function update(mode, checkedAt = now()) {
     if (checkedAt !== null && (mode === "game" || mode === "desktop")) {
       lastMode = mode;
-      sawGameMode ||= mode === "game";
       missingSince = null;
       if (mode === "game" || (waitForDesktopSampleAfter !== null && checkedAt >= waitForDesktopSampleAfter)) {
         waitForDesktopSampleAfter = null;
@@ -195,15 +193,12 @@ export function automaticCursorState(now = () => performance.now()) {
 
   function reset() {
     lastMode = null;
-    sawGameMode = false;
     missingSince = null;
     waitForDesktopSampleAfter = null;
   }
 
   function remoteAction(canActivate = true) {
-    // Ordinary typing on a desktop should not delay the pointer. After a game
-    // has captured it, any key may dismiss a menu and re-enter that view.
-    if (lastMode === "desktop" && (canActivate || sawGameMode)) {
+    if (lastMode === "desktop" && canActivate) {
       waitForDesktopSampleAfter = now() + CURSOR_SWITCH_SETTLE_MS;
     }
   }

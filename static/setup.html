@@ -29,7 +29,7 @@
       <fieldset id="setup-options" disabled>
         <legend>主机发现</legend>
         <section class="discovery-section" aria-label="扫描范围">
-          <label class="discovery-option"><span>自动识别局域网<small>随 Hub 所在网络更新扫描范围。</small></span><input id="auto-networks" class="discovery-switch" type="checkbox" role="switch" checked></label>
+          <label class="discovery-option"><span>自动识别局域网<small>随 Hub 所在网络更新扫描范围。</small></span><input id="auto-networks" class="form-switch" type="checkbox" role="switch" checked></label>
           <div id="setup-detected" class="discovery-ranges">
             <p>本机识别到的网段</p>
             <ul id="detected-networks" class="network-list" aria-label="本机识别到的网段"></ul>
@@ -44,7 +44,7 @@
           </details>
         </section>
         <section class="discovery-section" aria-label="发现方式">
-          <label class="discovery-option"><span>定时扫描<small>每分钟检查一次扫描范围。</small></span><input id="scan-fallback" class="discovery-switch" type="checkbox" role="switch" checked></label>
+          <label class="discovery-option"><span>定时扫描<small>每分钟检查一次扫描范围。</small></span><input id="scan-fallback" class="form-switch" type="checkbox" role="switch" checked></label>
         </section>
         <div class="discovery-footer">
           <p id="setup-message" class="form-message" role="status">正在读取本机网段…</p>

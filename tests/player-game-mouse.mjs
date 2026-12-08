@@ -204,6 +204,8 @@ test("an action in desktop mode holds absolute moves until a later cursor check"
   mouse.update("desktop", 320);
   assert.equal(mouse.canSendAbsolute(), true);
   mouse.remoteAction(false);
+  assert.equal(mouse.canSendAbsolute(), true);
+  mouse.remoteAction(true);
   assert.equal(mouse.canSendAbsolute(), false);
 });
 

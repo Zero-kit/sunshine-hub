@@ -7,18 +7,23 @@ const element = (id) => document.getElementById(id);
 const controls = element("hub-player-controls");
 const toggle = element("player-toggle");
 const inputSurface = element("input");
+const streamRoot = element("root");
 const dismiss = element("player-dismiss");
 const overlay = element("modal-overlay");
 const upstreamModal = element("modal-parent");
 const menu = element("player-menu");
+const videoFitButtons = menu.querySelectorAll("button[data-video-fit]");
+const videoFitPreferenceKey = "hub.player.videoFit";
 const network = element("player-network");
 const networkPanel = element("player-network-panel");
-const networkPositions = menu.querySelectorAll("[data-network-position]");
+const networkSettings = element("player-network-settings");
+const networkPositions = networkSettings.querySelectorAll("[data-network-position]");
 const networkPreferenceKey = "hub.player.network";
 const lock = element("player-lock");
 const mouseFeedback = element("player-mouse-feedback");
 const mouseStatus = element("player-mouse-status");
 const pausedMouseActions = element("player-mouse-actions");
+const pausedEscape = element("player-paused-escape");
 const fullscreen = element("player-fullscreen");
 const advanced = element("player-advanced");
 const preferences = element("player-shortcuts");
@@ -51,7 +56,9 @@ let mouseStatusTimer;
 let gameMousePreferred = false;
 let captureClick = false;
 let streamKeyActivated = false;
+let streamClickActivated = false;
 let escapeCaptured = false;
+let escapeFallbackShown = false;
 let fullscreenRequest = 0;
 let automaticMouse;
 let automaticMode = null;
@@ -68,6 +75,7 @@ const sampler = networkSampler({
 
 try { preferences.value = localStorage.getItem("hub.player.shortcuts") === "raw" ? "raw" : "auto"; } catch {}
 try { gameMousePreferred = gameMousePreference !== null && localStorage.getItem(gameMousePreference) === "1"; } catch {}
+try { if (localStorage.getItem(videoFitPreferenceKey) === "contain") setVideoFit("contain"); } catch {}
 try {
   const saved = JSON.parse(localStorage.getItem(networkPreferenceKey));
   networkPreference.enabled = saved?.enabled === true;
@@ -105,7 +113,7 @@ function tapRemoteEscape() {
 const conversion = shortcutInput(sendRemoteKey);
 const escapeKeys = escapeInput({
   tap: () => {
-    streamKeyActivated = true;
+    streamKeyActivated = game?.canResume() === true;
     tapRemoteEscape();
   },
   hold: () => {
@@ -166,6 +174,7 @@ for (const surface of [controls, dismiss, mouseFeedback, element("player-wait")]
 }
 window.addEventListener("mousedown", (event) => {
   streamKeyActivated = false;
+  streamClickActivated = false;
   if (event.button === 0) captureClick = false;
   if (cursorUnavailable() && !interactive(event.target)) {
     absorbMouseEvent(event);
@@ -196,7 +205,10 @@ window.addEventListener("mouseup", (event) => {
   }
   const localPress = localMouseButtons.delete(event.button);
   const remotePress = remoteMouseButtons.delete(event.button);
-  if (automaticMouse && remotePress && event.button === 0) automaticCursor.remoteAction();
+  if (automaticMouse && remotePress && event.button === 0) {
+    streamClickActivated = event.isTrusted && overVideo(event);
+    automaticCursor.remoteAction();
+  }
   if (interactive(event.target)) {
     if (remotePress) input()?.onMouseUp(event);
   } else if (localPress || (!remotePress && outsideStream(event))) {
@@ -259,13 +271,15 @@ function handlePlayerEscape(event) {
 }
 
 window.addEventListener("keydown", (event) => {
+  if (event.isTrusted) streamClickActivated = false;
   if (handlePlayerEscape(event)) return;
   if (event.isTrusted && !event.repeat) {
     const streamAction = streamKeyboardFocused(event.target) && !event.isComposing &&
       !["Tab", "Shift", "Control", "Meta", "Alt"].includes(event.key) &&
       !event.ctrlKey && !event.metaKey && !event.altKey;
-    if (automaticMouse && streamAction) automaticCursor.remoteAction(event.key === "Escape" || event.key === "Enter");
-    streamKeyActivated = streamAction && event.key !== "Escape" && navigator.userActivation?.isActive === true;
+    const resuming = game?.canResume() === true;
+    if (automaticMouse && streamAction) automaticCursor.remoteAction(resuming || event.key === "Escape" || event.key === "Enter");
+    streamKeyActivated = resuming && streamAction && event.key !== "Escape" && navigator.userActivation?.isActive === true;
   }
   if (event.key !== "Escape") return;
   if (event.target === menu.querySelector(".dropdown-trigger[aria-expanded='true']")) return;
@@ -315,6 +329,7 @@ function updateCursor() {
 function restoreCursor() {
   lastPointer = null;
   streamKeyActivated = false;
+  streamClickActivated = false;
   updateCursor();
 }
 window.addEventListener("pointermove", (event) => {
@@ -365,8 +380,7 @@ function selectAutomaticDesktopMouse() {
 
 function lockedMouseMessage() {
   if (escapeCaptured) return "短按 Esc 发给游戏 · 长按 Esc 退出控制";
-  if (!document.fullscreenElement && navigator.keyboard?.lock) return "Esc 释放鼠标 · 全屏可启用 Esc 快捷键";
-  return "Esc 释放鼠标";
+  return "Esc 释放鼠标 · F8 向游戏发送 Esc";
 }
 
 function announceGameMouse(state) {
@@ -375,7 +389,7 @@ function announceGameMouse(state) {
     armed: "点一下画面接管鼠标",
     pending: "正在锁定鼠标…",
     locked: lockedMouseMessage(),
-    paused: "点一下画面继续控鼠",
+    paused: escapeCaptured ? "点一下画面继续控鼠" : "鼠标已释放，可直接向游戏发送 Esc",
     desktop: "已恢复桌面鼠标",
     unavailable: "暂时收不到主机的鼠标状态，已释放光标。",
     error: "鼠标未锁定，请再点一下画面。",
@@ -384,7 +398,10 @@ function announceGameMouse(state) {
   clearTimeout(mouseStatusTimer);
   if (state === "locked" && !automaticMouse) rememberGameMouse(true);
   mouseStatus.textContent = messages[visibleState];
-  const routineSwitch = automaticMouse && (visibleState === "pending" || visibleState === "locked" || visibleState === "desktop");
+  const showEscapeFallback = visibleState === "locked" && !escapeCaptured && !escapeFallbackShown;
+  if (showEscapeFallback) escapeFallbackShown = true;
+  const routineSwitch = automaticMouse && !showEscapeFallback &&
+    (visibleState === "pending" || visibleState === "locked" || visibleState === "desktop");
   mouseFeedback.hidden = !streamReady || routineSwitch;
   pausedMouseActions.hidden = visibleState !== "armed" && visibleState !== "paused" && visibleState !== "error";
   if (visibleState === "locked" || visibleState === "desktop" || visibleState === "unsupported") {
@@ -462,6 +479,7 @@ function stopNetworkSampling() {
 function syncNetworkPanel() {
   const { enabled, position } = networkPreference;
   networkPanel.hidden = !enabled;
+  networkSettings.hidden = !enabled;
   networkPanel.dataset.position = position;
   network.setAttribute("aria-pressed", String(enabled));
   for (const button of networkPositions) {
@@ -488,6 +506,20 @@ toggle.addEventListener("click", (event) => {
   else dismissControls(event.detail > 0);
 });
 dismiss.addEventListener("click", () => dismissControls(true));
+function setVideoFit(fit) {
+  document.body.dataset.videoFit = fit;
+  for (const button of videoFitButtons) {
+    button.setAttribute("aria-pressed", String(button.dataset.videoFit === fit));
+  }
+  updateCursor();
+}
+for (const button of videoFitButtons) {
+  button.addEventListener("click", () => {
+    const fit = button.dataset.videoFit;
+    setVideoFit(fit);
+    try { localStorage.setItem(videoFitPreferenceKey, fit); } catch {}
+  });
+}
 network.addEventListener("click", () => {
   networkPreference.enabled = !networkPreference.enabled;
   saveNetworkPreference();
@@ -520,7 +552,7 @@ function syncInputSettings() {
   dropdowns.get(touchMode)?.();
   keyboard.disabled = !streamReady || !app?.getScreenKeyboard;
   sendKey.disabled = !streamReady || !app?.sidebar?.sendKeycodeButton;
-  remoteEscape.disabled = !streamReady || !input();
+  pausedEscape.disabled = remoteEscape.disabled = !streamReady || !input();
 }
 for (const [select, name] of [[mouseMode, "mouseMode"], [touchMode, "touchMode"]]) {
   select.addEventListener("change", () => {
@@ -549,11 +581,13 @@ sendKey.addEventListener("click", () => {
   // Moonlight Web Stream mounts its shortcut picker on this existing action.
   window.app?.sidebar?.sendKeycodeButton?.click();
 });
-remoteEscape.addEventListener("click", () => {
+function sendEscapeFromControls() {
   setControls(false);
   inputSurface.focus({ preventScroll: true });
   tapRemoteEscape();
-});
+}
+remoteEscape.addEventListener("click", sendEscapeFromControls);
+pausedEscape.addEventListener("click", sendEscapeFromControls);
 document.addEventListener("fullscreenchange", async () => {
   const fullscreenSurface = document.fullscreenElement;
   const change = ++fullscreenRequest;
@@ -618,7 +652,7 @@ function failure() {
 }
 function activeVideo() {
   const frame = window.app?.getStreamRect();
-  return frame?.width > 0 && frame?.height > 0 && Boolean(element("root").querySelector(".video-stream"));
+  return frame?.width > 0 && frame?.height > 0 && Boolean(streamRoot.querySelector(".video-stream"));
 }
 function followNativeModal() {
   overlay.classList.toggle("hub-upstream-connection", Boolean(upstreamModal.querySelector(".modal-video-connect")));
@@ -653,6 +687,16 @@ function bindPlayer() {
   const app = window.app;
   if (app && app !== previousApp) {
     previousApp = app;
+    const getContainedRect = app.getStreamRect.bind(app);
+    // The gateway uses this rectangle for mouse and touch coordinates. In fill
+    // mode the pixels occupy the whole element, including outside the fitted box.
+    app.getStreamRect = () => {
+      if (streamReady && document.body.dataset.videoFit === "fill") {
+        const video = streamRoot.querySelector(".video-stream");
+        if (video) return video.getBoundingClientRect();
+      }
+      return getContainedRect();
+    };
     // Register after the gateway's own lock listener so its desktop-mode reset
     // runs before we restore the selected Hub mode.
     game ??= gameMouse({
@@ -748,7 +792,8 @@ function tryAutomaticGameMouse() {
       (overStream || (streamKeyActivated && !lastPointer))) {
     game.arm();
     const canResume = game.canResume();
-    if (canResume || (game.armedForCapture() && navigator.userActivation?.isActive)) {
+    if (canResume || (streamClickActivated && game.armedForCapture() && navigator.userActivation?.isActive)) {
+      streamClickActivated = false;
       enableGameMouse();
     }
   }
