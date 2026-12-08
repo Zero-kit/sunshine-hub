@@ -1,5 +1,5 @@
 use super::{ApiError, ApiResult, App, json_body, missing, ok};
-use crate::{discovery::Discovery, management, web_stream};
+use crate::{discovery::Discovery, management, stream_pages::CONFIRM_CLOSE_WAIT, web_stream};
 use axum::{extract::Request, response::Response};
 use hyper::{Method, StatusCode};
 use serde_json::json;
@@ -37,13 +37,14 @@ pub(super) async fn route(
             gateway.apps(&find_host()?).await?
         }
         (true, "web-stream/pair") => {
-            let host = find_host()?;
+            let id = id.to_owned();
             tokio::spawn(async move {
                 let gateway = app
                     .gateway
                     .as_ref()
                     .ok_or_else(|| ApiError::conflict("请先在 Hub 部署机启用网页串流网关"))?;
-                let _guard = app.management_lock.lock().await;
+                let _guard = app.host_lock(&id).lock_owned().await;
+                let host = discovery.get(&id).ok_or_else(missing)?;
                 gateway.pair_host(&app.pairing, &host).await
             })
             .await
@@ -65,7 +66,8 @@ pub(super) async fn route(
                     .ok_or_else(|| ApiError::bad("请选择开启或关闭自动鼠标"))?;
                 let app = Arc::clone(&app);
                 tokio::spawn(async move {
-                    let _guard = app.management_lock.lock().await;
+                    let _guard = app.host_lock(&host.id).lock_owned().await;
+                    let host = discovery.get(&host.id).ok_or_else(missing)?;
                     if discovery.confirmed_state(&host).await.as_deref() != Some("free") {
                         return Err(ApiError::conflict(
                             "请先结束当前 Sunshine 会话，再更改自动鼠标设置",
@@ -94,14 +96,15 @@ pub(super) async fn route(
         }
         (false, "pairings") => pairing.pending(&find_host()?).await?,
         (true, "pairings") => {
-            let host = discovery.get(id);
             let body = json_body(request).await?;
-            let host =
-                host.ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到这台主机"))?;
+            let _guard = app.host_lock(id).lock_owned().await;
+            let host = find_host()?;
             pairing.submit(&host, body).await?
         }
         (_, "manage/apps" | "manage/streaming")
         | (true, "manage/restart" | "manage/restart/force" | "manage/session/end") => {
+            let confirm_end = endpoint == "manage/session/end"
+                && web_stream::query_value(request.uri().query(), "confirm") == Some("1");
             let id = id.to_owned();
             let endpoint = endpoint.to_owned();
             let change =
@@ -110,7 +113,14 @@ pub(super) async fn route(
                 } else {
                     None
                 };
-            let _guard = app.management_lock.lock().await;
+            let lock = app.host_lock(&id);
+            let _guard = if confirm_end {
+                lock.try_lock_owned().map_err(|_| {
+                    ApiError::conflict("正在处理这台 Sunshine 主机的操作，请稍后重试")
+                })?
+            } else {
+                lock.lock_owned().await
+            };
             let host = discovery
                 .get(&id)
                 .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "找不到这台主机"))?;
@@ -139,6 +149,15 @@ pub(super) async fn route(
                                 "Sunshine 未确认空闲。"
                             })
                             .with_code("sunshine_not_idle"));
+                        }
+                        "manage/session/end" if confirm_end => {
+                            let state = if state == "free" {
+                                Some(state)
+                            } else {
+                                management::end_session(pairing, &host).await?;
+                                discovery.wait_for_idle(&id, CONFIRM_CLOSE_WAIT).await
+                            };
+                            json!({"ok": true, "state": state.as_deref().unwrap_or("unknown")})
                         }
                         "manage/session/end" => {
                             let result = management::end_session(pairing, &host).await?;
@@ -178,7 +197,7 @@ pub(super) async fn route(
             if save || initialize {
                 let app = app.clone();
                 tokio::spawn(async move {
-                    let _guard = app.management_lock.lock().await;
+                    let _guard = app.host_lock(&id).lock_owned().await;
                     let host = discovery.get(&id).ok_or_else(missing)?;
                     if initialize {
                         app.pairing.initialize(host, body).await

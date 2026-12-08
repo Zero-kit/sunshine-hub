@@ -1,0 +1,63 @@
+:root {
+  color-scheme: dark;
+  font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  --background: #101012;
+  --text: #f4f4f5;
+  --panel: #18181b;
+  --panel-deep: #212124;
+  --line: #303034;
+  --input-line: #404047;
+  --muted: #a7a7af;
+  --accent: #e4e4e7;
+  --accent-hover: #fafafa;
+  --accent-text: #18181b;
+  --online: #71d5a6;
+  --busy: #f1b66a;
+  --error: #ff9fa3;
+  --dim: #888891;
+  --shadow: none;
+}
+@media (prefers-color-scheme: light) {
+  :root:not(.player-theme) {
+    color-scheme: light;
+    --background: #fafafa;
+    --text: #18181b;
+    --panel: #fff;
+    --panel-deep: #f7f7f8;
+    --line: #e4e4e7;
+    --input-line: #d4d4d8;
+    --muted: #5f5f68;
+    --accent: #27272a;
+    --accent-hover: #3f3f46;
+    --accent-text: #fafafa;
+    --online: #168054;
+    --busy: #9c590c;
+    --error: #b4232c;
+    --dim: #808088;
+    --shadow: 0 1px 2px #18181b0a;
+  }
+}
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+button, input, select { font: inherit; }
+button { cursor: pointer; }
+button:disabled { opacity: .5; cursor: default; }
+.ui-button, button:where(.primary, .secondary, .ghost, .dismiss, .dropdown-trigger) { border: 1px solid transparent; border-radius: 8px; padding: 8px 12px; min-height: 38px; font-size: .875rem; font-weight: 600; white-space: nowrap; }
+.primary { background: var(--accent); color: var(--accent-text); }
+.primary:hover:not(:disabled) { background: var(--accent-hover); }
+.secondary { color: var(--text); border-color: var(--input-line); background: var(--panel); }
+.secondary:hover:not(:disabled), .ghost:hover:not(:disabled) { background: var(--panel-deep); }
+.ghost { color: var(--text); background: transparent; }
+:focus-visible { outline: 2px solid var(--dim); outline-offset: 3px; }
+
+select.dropdown-value { position: absolute; width: 1px; height: 1px; min-height: 0; padding: 0; border: 0; clip-path: inset(50%); }
+.dropdown { position: relative; display: block; min-width: 0; }
+.dropdown > button { display: flex; width: 100%; min-height: 42px; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; border-color: var(--input-line); background: var(--panel); color: var(--text); text-align: left; white-space: normal; font-weight: 500; }
+.dropdown > button::after { content: ""; width: 6px; height: 6px; border: solid var(--muted); border-width: 0 1px 1px 0; transform: rotate(45deg); margin: -3px 3px 0 0; flex: none; }
+.dropdown > button[aria-expanded="true"]::after { transform: rotate(225deg); margin-top: 3px; }
+.dropdown > button[aria-invalid="true"] { border-color: var(--error); }
+.floating-panel { position: fixed; z-index: 2; inset: auto; display: grid; max-height: 210px; overflow: auto; overscroll-behavior: contain; margin: 0; background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px #0003; }
+.dropdown-list [role="option"] { padding: 8px 10px; border-radius: 5px; cursor: pointer; }
+.dropdown-list [role="option"]:hover, .dropdown-list .active { background: var(--panel-deep); }
+.dropdown-list [aria-selected="true"] { font-weight: 650; }
+.dropdown-list [aria-disabled="true"] { opacity: .5; cursor: default; }

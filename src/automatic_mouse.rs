@@ -18,6 +18,8 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
+const REPORT_MAX_AGE_MS: u128 = 4500;
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Settings {
     key: [u8; 32],
@@ -40,14 +42,42 @@ enum Mode {
 #[derive(Default)]
 struct Sample {
     last_poll: Option<Instant>,
-    fresh: Option<(u128, Mode)>,
+    latest: Option<(u128, Mode)>,
+    checked_at: Option<Instant>,
 }
 
 impl Sample {
+    fn report(&self) -> Option<(u128, Mode)> {
+        self.latest
+            .filter(|(time, _)| epoch_millis().abs_diff(*time) < REPORT_MAX_AGE_MS)
+    }
+
     fn mode(&self) -> Option<Mode> {
-        self.fresh
-            .filter(|(time, _)| epoch_millis().abs_diff(*time) < 4500)
-            .map(|(_, mode)| mode)
+        self.report().map(|(_, mode)| mode)
+    }
+
+    fn observe(&mut self, report: Option<(u128, Mode)>, started_at: Instant) {
+        self.checked_at = None;
+        if let Some(report) =
+            report.filter(|(time, _)| self.latest.is_none_or(|(last, _)| *time >= last))
+        {
+            self.latest = Some(report);
+            self.checked_at = Some(started_at);
+        }
+    }
+
+    fn response(&self, requested_at: Instant) -> Value {
+        let report = self.report();
+        let checked_before_request_ms =
+            self.checked_at
+                .filter(|_| report.is_some())
+                .map(|checked_at| {
+                    requested_at
+                        .saturating_duration_since(checked_at)
+                        .as_millis()
+                });
+        json!({"enabled": true, "mode": report.map(|(_, mode)| mode),
+            "checked_before_request_ms": checked_before_request_ms})
     }
 }
 
@@ -65,7 +95,7 @@ fn report(name: &str, key: &hmac::Key, now: u128) -> Option<(u128, Mode)> {
     hmac::verify(key, body.as_bytes(), &tag).ok()?;
     let (time, mode) = body.split_once('_')?;
     let time: u128 = time.parse().ok()?;
-    if now.abs_diff(time) >= 4500 {
+    if now.abs_diff(time) >= REPORT_MAX_AGE_MS {
         return None;
     }
     let mode = match mode {
@@ -88,6 +118,7 @@ struct State {
 pub struct AutomaticMouse {
     path: PathBuf,
     state: Mutex<State>,
+    save_lock: tokio::sync::Mutex<()>,
 }
 
 impl AutomaticMouse {
@@ -98,6 +129,7 @@ impl AutomaticMouse {
                 samples: BTreeMap::new(),
             }),
             path,
+            save_lock: Default::default(),
         })
     }
 
@@ -123,7 +155,18 @@ impl AutomaticMouse {
             .is_some_and(|setting| setting.installed)
     }
 
+    pub async fn forget(&self, host: &str) -> ApiResult<()> {
+        let setting = self.state.lock().unwrap().settings.get(host).cloned();
+        if let Some(mut setting) = setting.filter(|setting| setting.installed) {
+            // Retain the previous command identity so a later setup can reuse or remove it.
+            setting.installed = false;
+            self.save(host, Some(setting)).await?;
+        }
+        Ok(())
+    }
+
     pub async fn poll(&self, pairing: &Pairing, host: &PublicHost) -> Value {
+        let requested_at = Instant::now();
         let (setting, sample) = {
             let mut state = self.state.lock().unwrap();
             let Some(setting) = state
@@ -142,7 +185,10 @@ impl AutomaticMouse {
             .last_poll
             .is_none_or(|time| time.elapsed() >= Duration::from_millis(100))
         {
-            current.last_poll = Some(Instant::now());
+            let started_at = Instant::now();
+            current.last_poll = Some(started_at);
+            // An interrupted or failed check must leave only the cached report.
+            current.checked_at = None;
             let path = state_directory(&setting.key);
             let uri = format!(
                 "/api/browse?type=file&path={}",
@@ -153,7 +199,7 @@ impl AutomaticMouse {
                 pairing.management_call(host, Method::GET, &uri, None),
             )
             .await;
-            if let Ok(Ok(result)) = result {
+            let latest = result.ok().and_then(Result::ok).and_then(|result| {
                 // Sunshine's picker returns the parent directory if the worker
                 // has not created its own directory. Do not examine that listing.
                 if result["path"]
@@ -162,25 +208,23 @@ impl AutomaticMouse {
                 {
                     let auth = hmac::Key::new(hmac::HMAC_SHA256, &setting.key);
                     let now = epoch_millis();
-                    let newest = result["entries"]
+                    result["entries"]
                         .as_array()
                         .into_iter()
                         .flatten()
                         .filter(|entry| entry["type"] == "file")
                         .filter_map(|entry| report(entry["name"].as_str()?, &auth, now))
-                        .max_by_key(|(time, _)| *time);
-                    if let Some(newest) = newest {
-                        if current.fresh.is_none_or(|(time, _)| newest.0 >= time) {
-                            current.fresh = Some(newest);
-                        }
-                    }
+                        .max_by_key(|(time, _)| *time)
+                } else {
+                    None
                 }
-            }
+            });
+            current.observe(latest, started_at);
         }
-        json!({"enabled": true, "mode": current.mode()})
+        current.response(requested_at)
     }
 
-    // The API holds the Sunshine management lock for this read-modify-write.
+    // The API holds the host lock for this read-modify-write.
     pub async fn configure(
         &self,
         pairing: &Pairing,
@@ -240,6 +284,7 @@ impl AutomaticMouse {
     }
 
     async fn save(&self, host: &str, setting: Option<Settings>) -> ApiResult<()> {
+        let _guard = self.save_lock.lock().await;
         let mut next = self.state.lock().unwrap().settings.clone();
         match setting {
             Some(setting) => {
@@ -415,6 +460,44 @@ fn update_commands(entry: &mut Value, setting: &Settings, enabled: bool) -> ApiR
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn concurrent_hosts_keep_both_settings_and_forgetting_preserves_command_ownership() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("automatic-mouse.json");
+        let mouse = AutomaticMouse::load(path.clone()).unwrap();
+        let mut desktop = settings([1; 32]);
+        desktop.installed = true;
+        let mut laptop = settings([2; 32]);
+        laptop.installed = true;
+        let (first, second) = tokio::join!(
+            mouse.save("desktop", Some(desktop)),
+            mouse.save("laptop", Some(laptop))
+        );
+        first.unwrap();
+        second.unwrap();
+        mouse.forget("desktop").await.unwrap();
+        let restored = AutomaticMouse::load(path).unwrap();
+        assert!(!restored.enabled("desktop"));
+        assert!(restored.enabled("laptop"));
+        assert_eq!(
+            restored.state.lock().unwrap().settings["desktop"].key,
+            [1; 32]
+        );
+    }
+
+    #[test]
+    fn cached_cursor_reports_retain_the_time_of_the_actual_check() {
+        let now = Instant::now();
+        let mut sample = Sample::default();
+        sample.observe(Some((epoch_millis(), Mode::Desktop)), now);
+        let later = now + Duration::from_millis(40);
+        assert_eq!(sample.response(now)["checked_before_request_ms"], 0);
+        assert_eq!(sample.response(later)["checked_before_request_ms"], 40);
+        sample.observe(None, later);
+        assert_eq!(sample.response(later)["mode"], "desktop");
+        assert!(sample.response(later)["checked_before_request_ms"].is_null());
+    }
 
     #[test]
     fn upgrades_only_the_saved_worker_and_can_remove_both_versions() {

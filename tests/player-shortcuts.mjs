@@ -3,39 +3,57 @@ import test from "node:test";
 import { escapeInput, shortcutInput, shortcutRoute } from "../static/player-shortcuts.js";
 
 const escape = (type, timeStamp, repeat = false) => ({ type, key: "Escape", timeStamp, repeat });
+const stream = { focused: true };
+const browser = { focused: true, browserOwnsEscape: true };
+const outside = { focused: false };
 
 test("short Escape is forwarded once on release, and long Escape only exits local control", (context) => {
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const events = [];
   const keys = escapeInput({ tap: () => events.push("remote"), hold: () => events.push("local") });
-  assert.equal(keys.handle(escape("keydown", 0), true), true);
+  assert.equal(keys.handle(escape("keydown", 0), stream), true);
   assert.deepEqual(events, []);
-  assert.equal(keys.handle(escape("keyup", 180), true), true);
+  assert.equal(keys.handle(escape("keyup", 180), stream), true);
   assert.deepEqual(events, ["remote"]);
 
-  assert.equal(keys.handle(escape("keydown", 500), true), true);
-  assert.equal(keys.handle(escape("keydown", 800, true), true), true);
+  assert.equal(keys.handle(escape("keydown", 500), stream), true);
+  assert.equal(keys.handle(escape("keydown", 800, true), stream), true);
   context.mock.timers.tick(700);
   assert.deepEqual(events, ["remote", "local"]);
-  assert.equal(keys.handle(escape("keyup", 1300), false), true);
+  assert.equal(keys.handle(escape("keyup", 1300), outside), true);
   assert.deepEqual(events, ["remote", "local"]);
 });
 
-test("cancelling a captured Escape consumes its release and leaves windowed Esc to the browser", (context) => {
+test("cancelling a captured Escape consumes its release and leaves keys outside the stream alone", (context) => {
   context.mock.timers.enable({ apis: ["setTimeout"] });
   const events = [];
   const keys = escapeInput({ tap: () => events.push("remote"), hold: () => events.push("local") });
-  assert.equal(keys.handle(escape("keydown", 0), true), true);
+  assert.equal(keys.handle(escape("keydown", 0), stream), true);
   keys.cancel();
   context.mock.timers.tick(900);
-  assert.equal(keys.handle(escape("keyup", 900), false), true);
+  assert.equal(keys.handle(escape("keyup", 900), outside), true);
   assert.deepEqual(events, []);
-  assert.equal(keys.handle(escape("keydown", 1000), false), false);
-  assert.equal(keys.handle(escape("keyup", 1100), false), false);
+  assert.equal(keys.handle(escape("keydown", 1000), outside), false);
+  assert.equal(keys.handle(escape("keyup", 1100), outside), false);
 
-  keys.handle(escape("keydown", 1200), true);
-  assert.equal(keys.handle(escape("keyup", 2000), true), true);
+  keys.handle(escape("keydown", 1200), stream);
+  assert.equal(keys.handle(escape("keyup", 2000), stream), true);
   assert.deepEqual(events, ["local"]);
+});
+
+test("Escape repeats after a native pointer unlock never become a remote Escape", (context) => {
+  context.mock.timers.enable({ apis: ["setTimeout"] });
+  const events = [];
+  const keys = escapeInput({ tap: () => events.push("remote"), hold: () => events.push("local") });
+  assert.equal(keys.handle(escape("keyup", 100), stream), true);
+  assert.equal(keys.handle(escape("keydown", 400, true), stream), true);
+  assert.equal(keys.handle(escape("keyup", 600), stream), true);
+  assert.equal(keys.handle(escape("keydown", 800), browser), false);
+  assert.equal(keys.handle(escape("keyup", 900), stream), true);
+  assert.deepEqual(events, []);
+  assert.equal(keys.handle(escape("keydown", 1100), stream), true);
+  assert.equal(keys.handle(escape("keyup", 1200), stream), true);
+  assert.deepEqual(events, ["remote"]);
 });
 
 function recorder(client, host) {

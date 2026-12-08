@@ -1,13 +1,21 @@
 const LOCK_SETTLE_MS = 90;
+const LOCK_TRANSITION_MS = 240;
+const CURSOR_LOSS_GRACE_MS = 1500;
+// Leave time for the Windows detector to sample both sides of a menu change.
+const CURSOR_SWITCH_SETTLE_MS = 250;
 
-export function gameMouse({ document, surface, getMode, setMode, send, announce, now = () => performance.now() }) {
+export function gameMouse({ document, surface, getMode, setMode, send, announce,
+  stable = () => true, now = () => performance.now() }) {
   let desktopMode = null;
   let captured = false;
   let pending = null;
   let restoring = false;
   let resumeAfterExit = false;
   let armedForCapture = false;
+  let lockedAt = 0;
   let acceptMovementAt = 0;
+  let settleCoordinatesUntil = 0;
+  let lockedPosition = null;
 
   function restore() {
     setMode(desktopMode);
@@ -30,7 +38,10 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
         return;
       }
       // The browser can emit a burst of recentering events after lock.
-      acceptMovementAt = now() + LOCK_SETTLE_MS;
+      lockedAt = now();
+      acceptMovementAt = lockedAt + LOCK_SETTLE_MS;
+      settleCoordinatesUntil = lockedAt + LOCK_TRANSITION_MS;
+      lockedPosition = null;
       setMode("relative");
       announce("locked");
     } else if (captured && document.pointerLockElement !== surface) {
@@ -103,8 +114,19 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
 
   function move(event) {
     if (desktopMode === null) return false;
-    if (!waiting() && now() >= acceptMovementAt &&
-        !(event.timeStamp < acceptMovementAt)) {
+    if (waiting()) return true;
+    const time = now();
+    const oldEvent = event.timeStamp < acceptMovementAt;
+    const { clientX, clientY } = event;
+    let positionChanged = false;
+    if (time < settleCoordinatesUntil && !(event.timeStamp < lockedAt) &&
+        Number.isFinite(clientX) && Number.isFinite(clientY)) {
+      // Pointer lock freezes client coordinates. A change during handoff is a
+      // queued position update, not a relative movement to send to the game.
+      positionChanged = lockedPosition !== null && (clientX !== lockedPosition.x || clientY !== lockedPosition.y);
+      lockedPosition = { x: clientX, y: clientY };
+    }
+    if (stable() && !positionChanged && time >= acceptMovementAt && !oldEvent) {
       // Relative movement is independent of the size of the displayed video.
       const { movementX: x, movementY: y } = event;
       if (Number.isFinite(x) && Number.isFinite(y) && (x || y)) {
@@ -148,6 +170,49 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
   return {
     arm, enable, move, waiting, pause, exit, canResume,
     armedForCapture: () => armedForCapture,
+  };
+}
+
+export function automaticCursorState(now = () => performance.now()) {
+  let lastMode = null;
+  let sawGameMode = false;
+  let missingSince = null;
+  let waitForDesktopSampleAfter = null;
+
+  function update(mode, checkedAt = now()) {
+    if (checkedAt !== null && (mode === "game" || mode === "desktop")) {
+      lastMode = mode;
+      sawGameMode ||= mode === "game";
+      missingSince = null;
+      if (mode === "game" || (waitForDesktopSampleAfter !== null && checkedAt >= waitForDesktopSampleAfter)) {
+        waitForDesktopSampleAfter = null;
+      }
+      return lastMode;
+    }
+    missingSince ??= now();
+    return now() - missingSince >= CURSOR_LOSS_GRACE_MS ? "unavailable" : lastMode;
+  }
+
+  function reset() {
+    lastMode = null;
+    sawGameMode = false;
+    missingSince = null;
+    waitForDesktopSampleAfter = null;
+  }
+
+  function remoteAction(canActivate = true) {
+    // Ordinary typing on a desktop should not delay the pointer. After a game
+    // has captured it, any key may dismiss a menu and re-enter that view.
+    if (lastMode === "desktop" && (canActivate || sawGameMode)) {
+      waitForDesktopSampleAfter = now() + CURSOR_SWITCH_SETTLE_MS;
+    }
+  }
+
+  return {
+    update, reset, remoteAction,
+    canCapture: () => missingSince === null && lastMode === "game",
+    canSendAbsolute: (dragging = false) => missingSince === null && lastMode === "desktop" &&
+      (dragging || waitForDesktopSampleAfter === null),
   };
 }
 

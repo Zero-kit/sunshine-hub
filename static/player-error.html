@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN" class="player-theme">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>暂时无法串流 · Sunshine Hub</title>
+  <link rel="icon" href="/hub-logo.png">
+  <link rel="stylesheet" href="/watch/hub-player.css">
+</head>
+<body class="hub-player" data-player-state="error" data-host="__HUB_HOST__">
+  <main id="player-wait" aria-labelledby="player-message">
+    <div class="player-card">
+      <h1 id="player-message">暂时无法串流</h1>
+      <p id="player-help" role="status">__HUB_LAUNCH_MESSAGE__</p>
+      <div class="player-recovery">
+        <button class="primary" id="player-repair" type="button" __HUB_REPAIR_HIDDEN__>修复网页串流配对</button>
+        <a class="ui-button primary" href="/?choose-app=__HUB_HOST__" __HUB_CHOOSE_APP_HIDDEN__>重新选应用</a>
+        <button class="primary" id="player-retry" type="button" __HUB_RETRY_HIDDEN__>重试连接</button>
+        <a class="ui-button ghost player-back" href="/">返回主机</a>
+      </div>
+    </div>
+  </main>
+  <script type="module" src="/watch/hub-player-error.js"></script>
+</body>
+</html>

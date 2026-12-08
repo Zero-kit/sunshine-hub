@@ -25,14 +25,14 @@
         <button type="button" id="add" class="primary"><span aria-hidden="true">＋</span> 新增主机</button>
       </div>
     </div>
-    <div class="summary" aria-label="主机统计">
-      <div><span><i class="dot free" aria-hidden="true"></i>空闲</span><strong id="free">–</strong></div>
-      <div><span><i class="dot busy" aria-hidden="true"></i>会话占用</span><strong id="busy">–</strong></div>
-      <div><span><i class="dot" aria-hidden="true"></i>离线</span><strong id="offline">–</strong></div>
-      <div id="unknown-stat" hidden><span><i class="dot unknown" aria-hidden="true"></i>状态未知</span><strong id="unknown">–</strong></div>
-    </div>
     <div class="list-heading">
       <h2>主机列表</h2>
+      <ul class="summary" aria-label="主机统计" hidden>
+        <li><i class="dot free" aria-hidden="true"></i>空闲 <strong id="free">0</strong></li>
+        <li><i class="dot busy" aria-hidden="true"></i>会话占用 <strong id="busy">0</strong></li>
+        <li><i class="dot" aria-hidden="true"></i>离线 <strong id="offline">0</strong></li>
+        <li id="unknown-stat" hidden><i class="dot unknown" aria-hidden="true"></i>状态未知 <strong id="unknown">0</strong></li>
+      </ul>
       <details class="discovery">
         <summary><i id="discovery-dot" class="dot" aria-hidden="true"></i>发现状态</summary>
         <div class="discovery-panel">
@@ -46,6 +46,7 @@
       </details>
     </div>
     <p id="feedback" role="status" class="feedback"></p>
+    <p id="gateway-status" role="status" class="feedback" hidden></p>
     <section id="hosts" class="hosts" aria-label="主机列表"></section>
   </main>
 
@@ -54,7 +55,8 @@
       <div class="card-top">
         <span class="device" aria-hidden="true"><i></i></span>
         <div class="host-title"><h3></h3></div>
-        <span class="state"><i class="dot" aria-hidden="true"></i><span></span></span>
+        <span class="state host-state"><i class="dot" aria-hidden="true"></i><span></span></span>
+        <button class="state ghost action-session" type="button" aria-haspopup="dialog" hidden><i class="dot" aria-hidden="true"></i><span></span></button>
       </div>
       <div class="address">
         <div><span>Moonlight 连接地址</span><code class="connect-address"></code><p class="copy-note" role="status"></p></div>
@@ -62,13 +64,15 @@
       </div>
       <div class="card-actions">
         <div class="watch-actions" hidden>
-          <a class="primary action-watch" target="_blank" rel="noopener"><span aria-hidden="true" class="play-icon"></span>网页串流</a>
-          <button class="secondary action-resolution" type="button" title="串流画质">1080p</button>
-          <button class="secondary action-watch-apps" type="button">应用</button>
+          <div class="watch-launch">
+            <a class="ui-button primary action-watch" target="_blank" rel="noopener"><span aria-hidden="true" class="play-icon"></span>网页串流</a>
+            <button class="secondary action-resolution" type="button" title="串流画质">1080p</button>
+          </div>
+          <button class="secondary action-watch-apps" type="button">启动应用</button>
         </div>
         <button class="secondary action-enable-watch" type="button" hidden>启用网页串流</button>
         <button class="secondary action-settings" type="button">管理 Sunshine</button>
-        <button class="secondary action-pair" type="button" hidden>提交 PIN</button>
+        <button class="secondary action-pair" type="button" hidden>Moonlight PIN</button>
       </div>
       <p class="pairing-hint" hidden></p>
       <details class="host-details">
@@ -205,7 +209,7 @@
   </dialog>
   <dialog id="settings-dialog" aria-labelledby="settings-title">
     <form id="settings-form">
-      <div class="dialog-heading"><h2 id="settings-title">配置配对</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-heading"><h2 id="settings-title">Sunshine 管理账号</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
       <p id="settings-guide"></p>
       <fieldset disabled>
         <label>Sunshine 管理账号<input name="username" maxlength="128" autocomplete="off" required></label>
@@ -227,26 +231,28 @@
         <span id="manage-host-state" class="state" role="status"><i class="dot" aria-hidden="true"></i><span></span></span>
       </div>
       <div id="manage-watch" class="watch-actions" hidden>
-        <a class="primary action-watch" target="_blank" rel="noopener"><span aria-hidden="true" class="play-icon"></span>网页串流</a>
-        <button class="secondary action-resolution" type="button" title="串流画质">1080p</button>
-        <button class="secondary action-watch-apps" type="button">应用</button>
+        <div class="watch-launch">
+          <a class="ui-button primary action-watch" target="_blank" rel="noopener"><span aria-hidden="true" class="play-icon"></span>网页串流</a>
+          <button class="secondary action-resolution" type="button" title="串流画质">1080p</button>
+        </div>
+        <button class="secondary action-watch-apps" type="button">启动应用</button>
       </div>
       <button class="dismiss" type="button" aria-label="关闭">×</button>
     </div>
     <div class="manage-body">
       <div class="manage-toolbar">
         <div role="group" aria-label="管理内容">
-          <button id="manage-apps-tab" type="button" class="secondary" aria-controls="manage-apps" aria-pressed="true">应用列表</button>
+          <button id="manage-apps-tab" type="button" class="secondary" aria-controls="manage-apps" aria-pressed="true">应用管理</button>
           <button id="manage-streaming-tab" type="button" class="secondary" aria-controls="manage-streaming" aria-pressed="false">串流设置</button>
         </div>
         <div class="manage-host-actions">
           <button id="manage-rename-host" type="button" class="ghost">编辑名称</button>
-          <button id="manage-account" type="button" class="ghost">Sunshine 账号</button>
+          <button id="manage-account" type="button" class="ghost">Sunshine 管理账号</button>
         </div>
       </div>
       <p id="manage-message" class="form-message" role="status"></p>
       <button id="manage-reload" class="secondary" type="button" hidden>重新读取</button>
-      <section id="manage-apps" aria-label="应用列表" hidden>
+      <section id="manage-apps" aria-labelledby="manage-apps-tab" hidden>
         <div class="manage-app-actions">
           <button id="manage-add-app" type="button" class="secondary">新增应用</button>
         </div>
@@ -290,8 +296,9 @@
           </form>
         </details>
         <section class="manage-session" aria-labelledby="manage-session-title">
-          <h3 id="manage-session-title">会话管理</h3>
+          <h3 id="manage-session-title" tabindex="-1">会话管理</h3>
           <p id="manage-session-state"></p>
+          <p id="manage-end-session-status" class="form-message" role="status"></p>
           <p id="manage-restart-notice" class="manage-notice" role="status" hidden>设置已保存，重启 Sunshine 后生效。</p>
           <p id="manage-restart-status" class="manage-notice" role="status" hidden></p>
           <div class="settings-actions">
@@ -306,12 +313,16 @@
       <p id="manage-remove-feedback" class="form-message" role="status"></p>
       <button id="manage-remove-host" class="ghost danger" type="button">删除主机</button>
     </footer>
+    <div id="manage-app-menu" class="floating-panel" hidden>
+      <button id="manage-remove-app" class="ghost danger" type="button">删除应用</button>
+    </div>
   </dialog>
   <dialog id="watch-apps-dialog" aria-labelledby="watch-apps-title">
     <div class="dialog-heading"><h2 id="watch-apps-title">选择串流应用</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
     <p id="watch-apps-message" class="form-message" role="status"></p>
     <ul id="watch-apps-list"></ul>
-    <button id="watch-apps-repair" class="secondary" type="button" hidden>重新配对网页串流</button>
+    <button id="watch-apps-repair" class="secondary" type="button" hidden>修复网页串流配对</button>
+    <button id="watch-apps-retry" class="secondary" type="button" hidden>重新读取</button>
   </dialog>
   <dialog id="enable-watch-dialog" aria-labelledby="enable-watch-title">
     <form id="enable-watch-form">
@@ -324,7 +335,7 @@
   </dialog>
   <dialog id="pair-dialog" aria-labelledby="pair-title">
     <form id="pair-form">
-      <div class="dialog-heading"><h2 id="pair-title">PIN 配对</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
+      <div class="dialog-heading"><h2 id="pair-title">Moonlight PIN</h2><button class="dismiss" type="button" aria-label="关闭">×</button></div>
       <p id="pair-guide"></p>
       <label>待配对设备<select name="pairing_id" required></select></label>
       <div class="pairing-status">

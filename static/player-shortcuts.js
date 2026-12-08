@@ -11,26 +11,31 @@ export function escapeInput({ tap, hold, delay = 700 }) {
     started = null;
   }
 
-  function handle(event, enabled) {
+  function handle(event, { focused, browserOwnsEscape = false }) {
     if (event.key !== "Escape") return false;
+    const capture = focused && !browserOwnsEscape;
     if (event.type === "keydown") {
-      if (event.repeat) return swallowRelease;
+      if (event.repeat) {
+        // The browser may have consumed the initial press while unlocking.
+        swallowRelease ||= focused;
+        return swallowRelease;
+      }
       cancel();
-      swallowRelease = enabled;
-      if (enabled) {
+      swallowRelease = focused;
+      if (capture) {
         started = event.timeStamp;
         timer = setTimeout(() => {
           started = null;
           hold();
         }, delay);
       }
-      return swallowRelease;
+      return capture;
     }
-    if (!swallowRelease) return false;
+    if (!swallowRelease) return focused;
     swallowRelease = false;
     const down = started;
     cancel();
-    if (down !== null && enabled) {
+    if (down !== null && capture) {
       if (event.timeStamp - down >= delay) hold();
       else tap();
     }

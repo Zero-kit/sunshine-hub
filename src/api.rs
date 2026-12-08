@@ -24,7 +24,7 @@ use std::{
     collections::HashMap,
     fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
-    sync::Arc,
+    sync::{Arc, Weak},
     time::{Duration, Instant},
 };
 use sunshine::RestartStatus;
@@ -99,9 +99,11 @@ impl IntoResponse for ApiError {
 pub struct App {
     settings: Settings,
     gateway: Option<web_stream::Gateway>,
+    gateway_requested: bool,
     discovery: Mutex<Option<Arc<Discovery>>>,
     pairing: Arc<Pairing>,
-    management_lock: Mutex<()>,
+    host_locks: std::sync::Mutex<HashMap<String, Weak<Mutex<()>>>>,
+    discovery_settings_lock: Mutex<()>,
     stream_pages: StreamPages,
     restarts: Mutex<HashMap<String, (RestartStatus, Instant)>>,
     automatic_mouse: AutomaticMouse,
@@ -110,12 +112,25 @@ pub struct App {
 }
 
 impl App {
+    fn host_lock(&self, id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.host_locks.lock().unwrap();
+        if let Some(lock) = locks.get(id).and_then(Weak::upgrade) {
+            return lock;
+        }
+        locks.retain(|_, lock| lock.strong_count() != 0);
+        let lock = Arc::new(Mutex::new(()));
+        locks.insert(id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     pub fn router(
         settings: Settings,
         tls: bool,
         managed_gateway: Option<web_stream::WebStreamConfig>,
     ) -> anyhow::Result<Router> {
         let access = settings.authorization()?;
+        let gateway_requested = settings.config.web_stream.is_some()
+            || std::env::var_os("HUB_WEB_STREAM_BIN").is_some_and(|path| !path.is_empty());
         let gateway = settings
             .config
             .web_stream
@@ -135,15 +150,20 @@ impl App {
         let app = Arc::new(Self {
             settings,
             gateway,
+            gateway_requested,
             discovery: Mutex::new(discovery),
             pairing,
-            management_lock: Mutex::new(()),
+            host_locks: Default::default(),
+            discovery_settings_lock: Mutex::new(()),
             stream_pages: StreamPages::default(),
             restarts: Mutex::default(),
             automatic_mouse,
             access,
             tls,
         });
+        if app.gateway.is_some() {
+            app.start_stream_cleanup();
+        }
         Ok(Router::new().fallback(handle).with_state(app))
     }
 }
@@ -194,6 +214,9 @@ async fn route(app: Arc<App>, request: Request) -> ApiResult<Response> {
 
     if !mutate && path == "/style.css" {
         return Ok(asset(CSS, include_str!("../static/style.css")));
+    }
+    if !mutate && path == "/components.css" {
+        return Ok(asset(CSS, include_str!("../static/components.css")));
     }
     if !mutate && path == "/hub-logo.png" {
         return Ok(response(
@@ -401,8 +424,8 @@ async fn route(app: Arc<App>, request: Request) -> ApiResult<Response> {
             "/api/stream-pages/touch" | "/api/stream-pages/leave"
         )
     {
-        return watch::stream_page(app, discovery.ok_or_else(missing)?, request, stream_leave)
-            .await;
+        discovery.as_ref().ok_or_else(missing)?;
+        return watch::stream_page(&app, request, stream_leave).await;
     }
     if player_request {
         let path = path.into_owned();

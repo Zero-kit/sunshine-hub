@@ -66,6 +66,11 @@ pub(super) async fn route(
             return Ok(ok(preferences));
         }
         (false, "/api/hosts") => {
+            let gateway_status = match &app.gateway {
+                Some(gateway) => gateway.readiness().await,
+                None if app.gateway_requested => "unavailable",
+                None => "not_configured",
+            };
             let restarts = {
                 let mut restarts = app.restarts.lock().await;
                 restarts.retain(|_, (_, since)| since.elapsed() < Duration::from_secs(120));
@@ -87,11 +92,14 @@ pub(super) async fn route(
                         record["restart_status"] = json!(status);
                     }
                     if record["online"] == true {
-                        if let Some(status) = app
+                        if let Some(cleanup) = app
                             .stream_pages
                             .cleanup_status(&id, record["state"] == "busy")
                         {
-                            record["stream_cleanup"] = json!(status);
+                            record["stream_cleanup"] = json!(cleanup.status);
+                            if let Some(reason) = cleanup.reason {
+                                record["stream_cleanup_reason"] = json!(reason);
+                            }
                         }
                     }
                     record
@@ -100,7 +108,7 @@ pub(super) async fn route(
             let (_, auto_scan) = discovery.methods();
             return Ok(ok(
                 json!({"hosts": hosts, "mdns": discovery.mdns_status(), "auto_scan": auto_scan,
-                "scanning": discovery.scanning(), "last_scan": discovery.last_scan()}),
+                "scanning": discovery.scanning(), "last_scan": discovery.last_scan(), "gateway_status": gateway_status}),
             ));
         }
         (true, "/api/hosts") => {
@@ -176,7 +184,8 @@ pub(super) async fn route(
             let app = app.clone();
             let id = id.to_owned();
             tokio::spawn(async move {
-                let _guard = app.management_lock.lock().await;
+                let _guard = app.host_lock(&id).lock_owned().await;
+                app.automatic_mouse.forget(&id).await?;
                 app.pairing
                     .forget(id.clone(), app.settings.config.sunshine.get(&id).cloned())
                     .await?;
@@ -242,7 +251,7 @@ impl App {
         scan: bool,
         changes: NetworkChanges,
     ) -> ApiResult<Value> {
-        let _guard = self.management_lock.lock().await;
+        let _guard = self.discovery_settings_lock.lock().await;
         let settings = if changes.automatic.is_some()
             || changes.manual.is_some()
             || changes.interface.is_some()

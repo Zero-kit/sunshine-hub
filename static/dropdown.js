@@ -1,7 +1,75 @@
-export function mountDropdowns() {
+export function anchoredPanel(panel, { boundary, minWidth = 0, alignEnd = false } = {}) {
+  const popover = typeof panel.showPopover === "function";
+  if (popover) panel.setAttribute("popover", "manual");
+  panel.hidden = true;
+  let anchor;
+  let listeners;
+
+  function close() {
+    listeners?.abort();
+    listeners = undefined;
+    anchor?.setAttribute("aria-expanded", "false");
+    anchor?.removeAttribute("aria-activedescendant");
+    anchor = undefined;
+    if (popover && panel.matches(":popover-open")) panel.hidePopover();
+    panel.hidden = true;
+  }
+
+  function position() {
+    const rect = anchor.getBoundingClientRect();
+    const clipped = boundary?.getBoundingClientRect?.();
+    const height = document.documentElement.clientHeight;
+    const width = document.documentElement.clientWidth;
+    if (!rect.height || rect.bottom <= Math.max(0, clipped?.top ?? 0) ||
+        rect.top >= Math.min(height, clipped?.bottom ?? height)) {
+      close();
+      return;
+    }
+    const gap = 5;
+    const margin = 8;
+    const panelWidth = Math.min(Math.max(rect.width, minWidth), width - margin * 2);
+    const left = alignEnd ? rect.right - panelWidth : rect.left;
+    panel.style.width = `${panelWidth}px`;
+    panel.style.left = `${Math.max(margin, Math.min(left, width - margin - panelWidth))}px`;
+    panel.style.maxHeight = "";
+    const preferred = Math.min(panel.offsetHeight, panel.scrollHeight + 2);
+    const below = height - rect.bottom - gap - margin;
+    const above = rect.top - gap - margin;
+    const opensAbove = below < preferred && above > below;
+    const panelHeight = Math.max(0, Math.min(preferred, opensAbove ? above : below));
+    panel.style.maxHeight = `${panelHeight}px`;
+    panel.style.top = `${opensAbove ? rect.top - gap - panelHeight : rect.bottom + gap}px`;
+  }
+
+  function show(trigger) {
+    close();
+    anchor = trigger;
+    panel.hidden = false;
+    if (popover) panel.showPopover();
+    position();
+    if (!anchor) return false;
+    trigger.setAttribute("aria-expanded", "true");
+    listeners = new AbortController();
+    const signal = listeners.signal;
+    window.addEventListener("resize", position, { signal });
+    document.addEventListener("scroll", (event) => {
+      if (!panel.contains(event.target)) position();
+    }, { capture: true, signal });
+    const dismiss = (event) => {
+      if (!trigger.contains(event.target) && !panel.contains(event.target)) close();
+    };
+    document.addEventListener("pointerdown", dismiss, { capture: true, signal });
+    document.addEventListener("focusin", dismiss, { signal });
+    return true;
+  }
+  boundary?.closest?.("dialog")?.addEventListener("close", close);
+  return { show, close, get anchor() { return anchor; } };
+}
+
+export function mountDropdowns(scope = document, selector = "dialog select") {
   const dropdowns = new Map();
-  for (const select of document.querySelectorAll("dialog select")) {
-    const label = Array.from(select.parentElement.childNodes)
+  for (const select of scope.querySelectorAll(selector)) {
+    const label = Array.from((select.labels?.[0] || select.parentElement).childNodes)
       .filter((node) => node.nodeType === Node.TEXT_NODE)
       .map((node) => node.textContent.trim()).filter(Boolean).join(" ");
     const id = "picker-" + (select.id || select.name);
@@ -9,60 +77,30 @@ export function mountDropdowns() {
     wrapper.className = "dropdown";
     const button = document.createElement("button");
     button.type = "button";
+    button.className = "dropdown-trigger";
     button.setAttribute("role", "combobox");
     button.setAttribute("aria-label", label);
     button.setAttribute("aria-haspopup", "listbox");
     button.setAttribute("aria-controls", id);
     const list = document.createElement("span");
     list.id = id;
-    list.className = "dropdown-list";
+    list.className = "floating-panel dropdown-list";
     list.setAttribute("role", "listbox");
     list.setAttribute("aria-label", label);
-    const popover = typeof list.showPopover === "function";
-    if (popover) list.setAttribute("popover", "manual");
-    const dialog = select.closest("dialog");
+    if (scope !== document && typeof list.showPopover !== "function") continue;
+    const boundary = select.closest(".manage-body, dialog") || scope;
+    const floating = anchoredPanel(list, { boundary });
     let active = -1;
-    let listeners;
     select.classList.add("dropdown-value");
     select.tabIndex = -1;
     select.setAttribute("aria-hidden", "true");
     wrapper.append(button, list);
     select.after(wrapper);
 
-    function close() {
-      listeners?.abort();
-      listeners = undefined;
-      if (popover && list.matches(":popover-open")) list.hidePopover();
-      list.hidden = true;
-      button.setAttribute("aria-expanded", "false");
-      button.removeAttribute("aria-activedescendant");
-    }
-    function position() {
-      const anchor = button.getBoundingClientRect();
-      const gap = 5;
-      const margin = 8;
-      const width = document.documentElement.clientWidth;
-      const height = document.documentElement.clientHeight;
-      const clipped = dialog.getBoundingClientRect();
-      if (anchor.bottom <= Math.max(0, clipped.top) || anchor.top >= Math.min(height, clipped.bottom)) {
-        close();
-        return;
-      }
-      const menuWidth = Math.min(anchor.width, width - margin * 2);
-      list.style.width = `${menuWidth}px`;
-      list.style.left = `${Math.max(margin, Math.min(anchor.left, width - margin - menuWidth))}px`;
-      const preferred = Math.min(list.scrollHeight + 2, 210);
-      const below = height - anchor.bottom - gap - margin;
-      const above = anchor.top - gap - margin;
-      const opensAbove = below < preferred && above > below;
-      const menuHeight = Math.min(preferred, opensAbove ? above : below);
-      list.style.maxHeight = `${menuHeight}px`;
-      list.style.top = `${opensAbove ? anchor.top - gap - menuHeight : anchor.bottom + gap}px`;
-    }
     function sync() {
       button.textContent = select.selectedOptions[0]?.textContent || "请选择";
       button.disabled = select.disabled;
-      close();
+      floating.close();
     }
     function highlight(index) {
       active = index;
@@ -97,22 +135,11 @@ export function mountDropdowns() {
         return item;
       });
       list.replaceChildren(...items);
-      list.hidden = false;
-      if (popover) list.showPopover();
-      position();
-      if (list.hidden) return;
-      button.setAttribute("aria-expanded", "true");
+      if (!floating.show(button)) return;
+      button.focus({ preventScroll: true });
       highlight(select.options[select.selectedIndex]?.disabled ? items.findIndex((_, i) => !select.options[i].disabled) : select.selectedIndex);
-      listeners = new AbortController();
-      const signal = listeners.signal;
-      window.addEventListener("resize", position, { signal });
-      dialog.addEventListener("scroll", position, { signal });
-      const dismissOutside = (event) => { if (!wrapper.contains(event.target)) close(); };
-      document.addEventListener("pointerdown", dismissOutside, { capture: true, signal });
-      document.addEventListener("focusin", dismissOutside, { signal });
     }
-    button.addEventListener("click", () => list.hidden ? open() : close());
-    dialog.addEventListener("close", close);
+    button.addEventListener("click", () => list.hidden ? open() : floating.close());
     list.addEventListener("pointerdown", (event) => {
       if (event.target.closest("[data-index]")) event.preventDefault();
     });
@@ -127,7 +154,7 @@ export function mountDropdowns() {
       event.preventDefault();
       event.stopPropagation();
       if (list.hidden) return open();
-      if (event.key === "Escape") return close();
+      if (event.key === "Escape") return floating.close();
       if (event.key === "Enter" || event.key === " ") return choose(active);
       const options = Array.from(select.options);
       const next = event.key === "Home" ? options.findIndex((option) => !option.disabled)

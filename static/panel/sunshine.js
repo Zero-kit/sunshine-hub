@@ -1,5 +1,6 @@
+import { anchoredPanel } from "../dropdown.js";
 import { api, byId, confirmHostRemoval, paintMessage, updateMessage } from "./shared.js";
-import { paintHostState, status, streamCleanup } from "./host-state.js";
+import { paintHostState, status, streamCleanupMessage } from "./host-state.js";
 
 export function bindSunshineManagement({
   scheduleHosts, openSettings, editHostName, removeSavedHost, showFeedback, openResolution, paintWatch,
@@ -10,13 +11,25 @@ export function bindSunshineManagement({
   const manageStreamForm = byId("manage-stream-form");
   const manageSaveStreaming = byId("manage-save-streaming");
   const manageWatch = byId("manage-watch");
+  const desktopWatch = manageWatch.querySelector(".action-watch");
+  const manageAdvanced = byId("manage-advanced");
+  const endSessionButton = byId("manage-end-session");
+  const endSessionStatus = byId("manage-end-session-status");
   const autoMouseSettings = byId("manage-auto-mouse");
   const autoMouseToggle = byId("manage-auto-mouse-toggle");
   const manageReload = byId("manage-reload");
   const forceRestart = byId("manage-force-restart");
+  const appMenu = byId("manage-app-menu");
+  const removeApp = byId("manage-remove-app");
+  const appActions = anchoredPanel(appMenu, {
+    boundary: manageDialog.querySelector(".manage-body"),
+    minWidth: 106,
+    alignEnd: true,
+  });
   let managing = null;
   const pendingRestarts = new Set();
   const reconnectingHosts = new Set();
+  const endingSessions = new Set();
 
   manageDialog.querySelector(".dismiss").addEventListener("click", () => manageDialog.close());
 
@@ -31,7 +44,8 @@ export function bindSunshineManagement({
     const [, state] = status(host);
     paintHostState(byId("manage-host-state"), host);
     const reconnecting = host.restart_status === "waiting";
-    manageWatch.hidden = reconnecting || !host.online || !host.web_stream || session.desktopAvailable !== true;
+    manageWatch.hidden = reconnecting || !host.online || !host.web_stream;
+    desktopWatch.hidden = session.desktopAvailable !== true;
     if (!manageWatch.hidden) paintWatch(manageWatch, host);
 
     const messages = {
@@ -41,10 +55,16 @@ export function bindSunshineManagement({
       unknown: "Sunshine 暂未确认会话状态。",
     };
     const message = byId("manage-session-state");
-    const sessionText = reconnecting ? "正在等待 Sunshine 恢复服务。" : streamCleanup[host.stream_cleanup]?.message || messages[state];
+    const sessionText = reconnecting ? "正在等待 Sunshine 恢复服务。" : streamCleanupMessage(host) || messages[state];
     if (message.textContent !== sessionText) message.textContent = sessionText;
-    byId("manage-end-session").disabled = reconnecting || state === "free" || state === "offline";
-    byId("manage-restart").disabled = reconnecting || !host.online;
+    const ending = endingSessions.has(host.id);
+    const endMessage = ending ? "正在结束会话并等待 Sunshine 确认…" : session.endResult?.message ?? "";
+    if (endSessionStatus.textContent !== endMessage) {
+      paintMessage(endSessionStatus, endMessage, ending ? "" : session.endResult?.variant);
+    }
+    endSessionButton.disabled = ending || reconnecting || state === "free" || state === "offline";
+    byId("manage-restart").disabled = ending || reconnecting || !host.online;
+    forceRestart.disabled = ending;
     if (reconnecting || state === "offline") forceRestart.hidden = true;
     const restartMessages = {
       recovered: "Sunshine 管理接口已恢复，可以重新连接。",
@@ -59,19 +79,40 @@ export function bindSunshineManagement({
     if (session.autoMouseEnabled !== undefined) paintAutoMouseSettings(session);
   }
 
-  function openManagement(host) {
+  async function openManagement(host, { viewSession = false } = {}) {
     const path = "/api/hosts/" + encodeURIComponent(host.id);
-    managing = { host, path: path + "/manage/", autoMousePath: path + "/automatic-mouse" };
-    byId("manage-advanced").open = false;
+    const session = { host, path: path + "/manage/", autoMousePath: path + "/automatic-mouse" };
+    managing = session;
+    manageAdvanced.open = false;
     paintMessage(byId("manage-remove-feedback"), "");
     paintManagementHost(managing);
     manageDialog.showModal();
-    selectManagePanel("apps");
+    await selectManagePanel(viewSession ? "streaming" : "apps");
+    if (viewSession && managing === session && manageDialog.open && session.panel === "streaming") {
+      const heading = byId("manage-session-title");
+      heading.focus({ preventScroll: true });
+      heading.closest(".manage-session").scrollIntoView({ block: "nearest" });
+    }
   }
 
   manageDialog.addEventListener("close", () => {
-    if (!manageDialog.open) managing = null;
+    if (!manageDialog.open && !managing?.choosingApp) managing = null;
   });
+
+  function suspendForAppPicker() {
+    const session = managing;
+    if (!session || session.busy || !manageDialog.open) return;
+    appActions.close();
+    session.choosingApp = true;
+    manageDialog.close();
+    return () => {
+      if (managing !== session) return;
+      session.choosingApp = false;
+      manageDialog.showModal();
+      (manageWatch.hidden ? manageDialog.querySelector(".dismiss") : manageWatch.querySelector(".action-watch-apps"))
+        .focus({ preventScroll: true });
+    };
+  }
 
   byId("manage-account").addEventListener("click", () => {
     if (!managing || managing.busy) return;
@@ -132,11 +173,14 @@ export function bindSunshineManagement({
   function selectManagePanel(panel) {
     const session = managing;
     if (!session || session.busy) return;
+    appActions.close();
     session.panel = panel;
     byId("manage-apps-tab").setAttribute("aria-pressed", String(panel === "apps"));
     byId("manage-streaming-tab").setAttribute("aria-pressed", String(panel === "streaming"));
     byId("manage-apps").hidden = true;
-    manageStreaming.hidden = true;
+    manageStreaming.hidden = panel !== "streaming";
+    manageAdvanced.hidden = true;
+    autoMouseSettings.hidden = true;
     forceRestart.hidden = true;
     paintMessage(byId("manage-app-feedback"), "");
     updateMessage(manageStreamForm, "");
@@ -172,7 +216,7 @@ export function bindSunshineManagement({
       }
       session.streamingValues = values;
       manageSaveStreaming.disabled = true;
-      manageStreaming.hidden = false;
+      manageAdvanced.hidden = false;
       autoMouseSettings.hidden = !session.host.web_stream;
       if (!autoMouseSettings.hidden) {
         session.autoMouseEnabled = undefined;
@@ -217,6 +261,7 @@ export function bindSunshineManagement({
 
   function renderApplications(session, entries) {
     const list = byId("manage-app-list");
+    appActions.close();
     list.replaceChildren();
     manageAppForm.hidden = true;
     if (!entries.length) {
@@ -236,23 +281,26 @@ export function bindSunshineManagement({
       edit.textContent = "编辑";
       edit.setAttribute("aria-label", "编辑 " + name.textContent);
       edit.addEventListener("click", () => editApplication(entry));
-      const remove = document.createElement("button");
-      remove.type = "button";
-      remove.className = "ghost danger";
-      remove.textContent = "删除";
-      remove.setAttribute("aria-label", "删除 " + name.textContent);
-      remove.addEventListener("click", () => {
-        if (window.confirm("从 Sunshine 应用列表删除「" + name.textContent + "」？")) {
-          saveApplication(session, { action: "delete", index: entry.index }, "应用已删除。");
-        }
+      const more = document.createElement("button");
+      more.type = "button";
+      more.className = "secondary manage-more";
+      more.textContent = "⋯";
+      more.setAttribute("aria-label", name.textContent + "的更多操作");
+      more.setAttribute("aria-controls", appMenu.id);
+      more.setAttribute("aria-expanded", "false");
+      more.addEventListener("click", () => {
+        if (appActions.anchor === more) return appActions.close();
+        if (!appActions.show(more)) return;
+        removeApp.setAttribute("aria-label", "删除 " + name.textContent);
+        removeApp.onclick = () => {
+          closeAppActions();
+          if (managing === session && !session.busy &&
+              window.confirm("从 Sunshine 应用列表删除「" + name.textContent + "」？")) {
+            saveApplication(session, { action: "delete", index: entry.index }, "应用已删除。");
+          }
+        };
+        removeApp.focus({ preventScroll: true });
       });
-      const more = document.createElement("details");
-      more.className = "manage-more";
-      more.setAttribute("name", "manage-app-actions");
-      const summary = document.createElement("summary");
-      summary.setAttribute("aria-label", name.textContent + "的更多操作");
-      summary.textContent = "⋯";
-      more.append(summary, remove);
       const controls = document.createElement("div");
       controls.className = "manage-app-controls";
       controls.append(edit, more);
@@ -260,6 +308,17 @@ export function bindSunshineManagement({
       list.append(row);
     }
   }
+
+  function closeAppActions() {
+    const trigger = appActions.anchor;
+    appActions.close();
+    trigger?.focus({ preventScroll: true });
+  }
+
+  appMenu.addEventListener("keydown", (event) => {
+    if (event.key === "Escape") event.preventDefault();
+    if (event.key === "Escape" || event.key === "Tab") closeAppActions();
+  });
 
   function editApplication(entry) {
     if (!managing || managing.busy) return;
@@ -368,16 +427,37 @@ export function bindSunshineManagement({
     manageOperation(session, "正在请求强制重启 Sunshine…", () => requestRestart(session, "/force"));
   });
 
-  byId("manage-end-session").addEventListener("click", () => {
+  endSessionButton.addEventListener("click", async () => {
     const session = managing;
-    if (!session || session.busy || !window.confirm("结束「" + session.host.name + "」的当前会话？串流会断开，应用可能退出，请先保存进度。")) return;
-    manageOperation(session, "正在结束当前会话…", async () => {
-      await api(session.path + "session/end", {});
+    if (!session || session.busy || endSessionButton.disabled ||
+        !window.confirm("结束「" + session.host.name + "」的当前会话？串流会断开，应用可能退出，请先保存进度。")) return;
+    const { id } = session.host;
+    session.busy = true;
+    endingSessions.add(id);
+    paintManagementHost(session);
+    let result;
+    let state;
+    try {
+      ({ state } = await api(session.path + "session/end?confirm=1", {}));
+      result = {
+        free: { message: "会话已结束，Sunshine 已确认空闲。", variant: "success" },
+        busy: { message: "Sunshine 已接受请求，但会话仍占用。", variant: "error" },
+      }[state] || { message: "Sunshine 已接受请求，暂时无法确认会话状态。", variant: "error" };
+    } catch (error) {
+      result = { message: error.message, variant: "error" };
+    } finally {
+      endingSessions.delete(id);
+      session.busy = false;
       scheduleHosts(0);
-      if (managing !== session) return;
-      forceRestart.hidden = true;
-      manageMessage("Sunshine 已接受结束会话的请求。", "success");
-    });
+      if (managing?.host.id === id) {
+        managing.endResult = result;
+        if (state === "free") {
+          managing.host = { ...managing.host, state, stream_cleanup: undefined };
+          forceRestart.hidden = true;
+        }
+        paintManagementHost(managing);
+      }
+    }
   });
 
   function updateHosts(hosts) {
@@ -405,5 +485,5 @@ export function bindSunshineManagement({
     reconnectingHosts.delete(id);
   }
 
-  return { openManagement, updateHosts, applyRename, forgetHost };
+  return { openManagement, suspendForAppPicker, updateHosts, applyRename, forgetHost };
 }

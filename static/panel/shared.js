@@ -13,9 +13,14 @@ export async function api(path, body, signal) {
   if (!result.ok) {
     const error = new Error(data.error || "请求失败");
     error.code = data.code;
+    error.status = result.status;
     throw error;
   }
   return data;
+}
+
+export function pairWebStream(hostId) {
+  return api("/api/hosts/" + encodeURIComponent(hostId) + "/web-stream/pair", {});
 }
 
 export function paintMessage(message, text, variant = "") {

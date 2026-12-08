@@ -140,7 +140,7 @@ export function bindPairingDialogs({ scheduleHosts, showFeedback }) {
   function setInitialSetup(session, fingerprint) {
     session.initialSetup = fingerprint;
     const initializing = Boolean(fingerprint);
-    byId("settings-title").textContent = initializing ? "初始化 Sunshine" : "连接 Sunshine";
+    byId("settings-title").textContent = initializing ? "初始化 Sunshine" : "Sunshine 管理账号";
     byId("settings-guide").textContent = initializing
       ? "为「" + session.host.name + "」（" + session.host.ip + "）创建 Sunshine 管理账号，并启用 Hub 配对。"
       : "连接「" + session.host.name + "」的管理账号，以管理 Sunshine 和批准 PIN 配对。";
@@ -199,7 +199,7 @@ export function bindPairingDialogs({ scheduleHosts, showFeedback }) {
         updateMessage(settingsForm, "连接通过，可以保存设置。", "success");
       } else {
         settingsDialog.close();
-        showFeedback(initializing ? "Sunshine 管理账号已创建，配对设置已保存。" : "配对设置已保存，Sunshine 管理接口验证通过。");
+        showFeedback(initializing ? "Sunshine 管理账号已创建并连接。" : "Sunshine 管理账号已验证并保存。");
       }
     } catch (error) {
       if (settingsDialog.open && editingSettings === session) {

@@ -2,6 +2,7 @@
 // a channel byte, keyframe flag, and four-byte timestamp before the frame.
 const VIDEO_CHANNEL = 1;
 const VIDEO_HEADER = 6;
+const STATS_STALE_MS = 3000;
 
 export function receiveVideo(socket, now = () => performance.now()) {
   let bytes = 0;
@@ -30,6 +31,62 @@ export function receiveVideo(socket, now = () => performance.now()) {
       socket.removeEventListener("message", count);
     },
   };
+}
+
+export function networkSampler({ getStream, paint, now = () => performance.now() }) {
+  let current;
+
+  function stop() {
+    current?.meter?.stop();
+    current = undefined;
+  }
+
+  function matches(source, stream) {
+    const transport = stream?.transport;
+    return stream === source.stream && transport === source.transport &&
+      transport.ws === source.socket && transport.peer === source.peer &&
+      (!source.socket || source.socket.readyState === 1) &&
+      (!source.peer || source.peer.connectionState === "connected");
+  }
+
+  async function update() {
+    const stream = getStream();
+    const transport = stream?.transport;
+    if (!current || !matches(current, stream)) {
+      stop();
+      paint(null);
+      const socket = transport?.ws;
+      const peer = transport?.peer;
+      const connected = socket ? socket.readyState === 1 : peer?.connectionState === "connected";
+      if (!connected || typeof transport.getStats !== "function") return;
+      current = {
+        stream, transport, socket, peer,
+        meter: socket?.binaryType === "arraybuffer" ? receiveVideo(socket, now) : null,
+        protocol: socket ? "WebSocket" : "WebRTC",
+        pending: null,
+      };
+    }
+    const source = current;
+    const time = now();
+    if (source.pending !== null) {
+      if (time - source.pending >= STATS_STALE_MS) paint(null);
+      return;
+    }
+    source.pending = time;
+    try {
+      // The viewer's shared stats cache can retain fields from a previous transport.
+      const stats = await source.transport.getStats();
+      if (source === current && matches(source, getStream())) {
+        paint(networkReadout(stats ?? {}, source.protocol, source.meter?.sample()));
+      }
+    } catch {
+      if (source === current) paint(null);
+    } finally {
+      source.pending = null;
+    }
+  }
+
+  return { update, stop };
 }
 
 function measured(value) {

@@ -1,9 +1,12 @@
-use super::{IDENTITY, IO_TIMEOUT, WATCH, WebStreamConfig, gateway_unavailable};
+use super::{
+    IDENTITY, IO_TIMEOUT, WATCH, WebStreamConfig, gateway_address_changed, gateway_unavailable,
+};
 use crate::{
     access::SessionLease,
     api::{ApiError, ApiResult},
     config,
     discovery::{PublicHost, valid_id},
+    management,
     pairing::Pairing,
     web_stream::{LaunchOptions, StreamApp},
     wire,
@@ -14,12 +17,13 @@ use futures_util::{StreamExt, stream};
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::{Method, StatusCode, body::Incoming, client::conn::http1, header};
 use hyper_util::rt::TokioIo;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, HashSet},
     path::PathBuf,
-    sync::RwLock,
-    time::Duration,
+    sync::{Arc, RwLock},
+    time::{Duration, Instant},
 };
 use tokio::{
     task::JoinSet,
@@ -28,13 +32,32 @@ use tokio::{
 
 pub struct Gateway {
     config: WebStreamConfig,
-    paired: RwLock<BTreeMap<String, u32>>,
+    paired: RwLock<BTreeMap<String, GatewayPairing>>,
     path: PathBuf,
+    save_lock: tokio::sync::Mutex<()>,
+    readiness: tokio::sync::Mutex<Option<(Instant, bool)>>,
+    created_at: Instant,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum GatewayPairing {
+    Verified { gateway_id: u32, client_id: String },
+    Legacy(u32),
+}
+
+impl GatewayPairing {
+    fn gateway_id(&self) -> u32 {
+        match self {
+            Self::Verified { gateway_id, .. } | Self::Legacy(gateway_id) => *gateway_id,
+        }
+    }
 }
 
 impl Gateway {
     pub fn load(config: WebStreamConfig, path: PathBuf) -> Result<Self> {
-        let paired: BTreeMap<String, u32> = config::read_private_json(&path)?.unwrap_or_default();
+        let paired: BTreeMap<String, GatewayPairing> =
+            config::read_private_json(&path)?.unwrap_or_default();
         ensure!(
             paired.keys().all(|id| valid_id(id)),
             "网页串流配对文件包含无效的主机 ID"
@@ -43,6 +66,9 @@ impl Gateway {
             config,
             paired: RwLock::new(paired),
             path,
+            save_lock: Default::default(),
+            readiness: Default::default(),
+            created_at: Instant::now(),
         })
     }
 
@@ -51,26 +77,81 @@ impl Gateway {
             .read()
             .unwrap()
             .get(host)
-            .or_else(|| self.config.hosts.get(host))
-            .copied()
+            .map(GatewayPairing::gateway_id)
+            .or_else(|| self.config.hosts.get(host).copied())
     }
 
     pub fn available(&self, host: &str) -> bool {
         self.gateway_id(host).is_some()
     }
 
+    pub async fn readiness(&self) -> &'static str {
+        let mut cached = self.readiness.lock().await;
+        let ready = match *cached {
+            Some((at, ready)) if at.elapsed() < Duration::from_secs(3) => ready,
+            _ => {
+                let ready = timeout(
+                    Duration::from_millis(750),
+                    self.config.get_json("/watch/api/role"),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok_and(|role| role.is_object()));
+                *cached = Some((Instant::now(), ready));
+                ready
+            }
+        };
+        if ready {
+            "ready"
+        } else if self.created_at.elapsed() < Duration::from_secs(5) {
+            "starting"
+        } else {
+            "unavailable"
+        }
+    }
+
+    pub async fn rtc_closed(&self, stream: u32) -> bool {
+        // In Moonlight Web Stream v3, an empty trickle request checks the session
+        // without adding an ICE candidate. Only its explicit closed reply is conclusive.
+        let budget = Duration::from_secs(2);
+        timeout(budget, async {
+            let path = format!("{WATCH}/api/host/stream/webrtc/{stream}");
+            let request = wire::request(self.config.address(), &path)
+                .method(Method::PATCH)
+                .header(&self.config.auth_header, IDENTITY)
+                .header(header::CONTENT_TYPE, "application/trickle-ice-sdpfrag")
+                .body(Full::default())
+                .map_err(ApiError::internal)?;
+            let (status, body) =
+                wire::exchange(self.config.connect().await?, request, budget, 1024)
+                    .await
+                    .map_err(ApiError::internal)?;
+            Ok::<_, ApiError>(
+                status == StatusCode::NOT_FOUND && body.as_ref() == b"stream not found",
+            )
+        })
+        .await
+        .is_ok_and(|result| matches!(result, Ok(true)))
+    }
+
+    pub fn owns_client(&self, host: &str, client_id: &str) -> bool {
+        matches!(self.paired.read().unwrap().get(host),
+            Some(GatewayPairing::Verified { client_id: verified, .. }) if verified == client_id)
+    }
+
     pub fn host_id(&self, gateway_id: u32) -> Option<String> {
         let paired = self.paired.read().unwrap();
         paired
             .iter()
-            .find(|(_, id)| **id == gateway_id)
+            .find(|(_, entry)| entry.gateway_id() == gateway_id)
+            .map(|(host, _)| host)
             .or_else(|| {
                 self.config
                     .hosts
                     .iter()
                     .find(|(host, id)| **id == gateway_id && !paired.contains_key(*host))
+                    .map(|(host, _)| host)
             })
-            .map(|(host, _)| host.clone())
+            .cloned()
     }
 
     pub async fn select_app(
@@ -78,16 +159,17 @@ impl Gateway {
         host: &PublicHost,
         options: &LaunchOptions,
     ) -> ApiResult<StreamApp> {
-        let id = self
-            .gateway_id(&host.id)
-            .ok_or_else(|| ApiError::new(StatusCode::NOT_FOUND, "这台主机尚未启用网页串流"))?;
+        let id = self.gateway_id(&host.id).ok_or_else(|| {
+            ApiError::new(StatusCode::NOT_FOUND, "这台主机尚未启用网页串流")
+                .with_code("gateway_pairing_required")
+        })?;
         self.config.select_app(host, id, options).await
     }
 
     pub async fn apps(&self, host: &PublicHost) -> ApiResult<Value> {
-        let id = self
-            .gateway_id(&host.id)
-            .ok_or_else(|| ApiError::conflict("请先为这台主机启用网页串流"))?;
+        let id = self.gateway_id(&host.id).ok_or_else(|| {
+            ApiError::conflict("这台主机尚未启用网页串流").with_code("gateway_pairing_required")
+        })?;
         self.config.apps(host, id).await
     }
 
@@ -95,8 +177,9 @@ impl Gateway {
         &self,
         request: Request,
         lease: Option<SessionLease>,
+        transport: Option<Arc<()>>,
     ) -> ApiResult<Response> {
-        self.config.proxy(request, lease).await
+        self.config.proxy(request, lease, transport).await
     }
 
     pub async fn pair_host(&self, pairing: &Pairing, host: &PublicHost) -> ApiResult<()> {
@@ -107,17 +190,34 @@ impl Gateway {
         let original = pairing.pending(host).await?;
         let detail = self.find_or_add(host).await?;
         let id = gateway_host_id(&detail).ok_or_else(gateway_unavailable)?;
-        if detail["paired"] != "Paired" {
-            self.approve_gateway_pin(pairing, host, id, &original)
+        let entry = if detail["paired"] == "Paired" {
+            self.paired
+                .read()
+                .unwrap()
+                .get(&host.id)
+                .filter(|entry| entry.gateway_id() == id)
+                .cloned()
+                .unwrap_or(GatewayPairing::Legacy(id))
+        } else {
+            let client_id = self
+                .approve_gateway_pin(pairing, host, id, &original)
                 .await?;
-        }
+            client_id.map_or(GatewayPairing::Legacy(id), |client_id| {
+                GatewayPairing::Verified {
+                    gateway_id: id,
+                    client_id,
+                }
+            })
+        };
+        let _guard = self.save_lock.lock().await;
         let mut paired = self.paired.read().unwrap().clone();
-        paired.retain(|other, gateway_id| other == &host.id || *gateway_id != id);
-        paired.insert(host.id.clone(), id);
+        paired.retain(|_, entry| entry.gateway_id() != id);
+        paired.insert(host.id.clone(), entry);
         self.save(paired).await
     }
 
     pub async fn forget(&self, id: &str) -> ApiResult<()> {
+        let _guard = self.save_lock.lock().await;
         let mut paired = self.paired.read().unwrap().clone();
         if paired.remove(id).is_none() {
             return Ok(());
@@ -125,7 +225,7 @@ impl Gateway {
         self.save(paired).await
     }
 
-    async fn save(&self, paired: BTreeMap<String, u32>) -> ApiResult<()> {
+    async fn save(&self, paired: BTreeMap<String, GatewayPairing>) -> ApiResult<()> {
         let paired = config::persist(self.path.clone(), paired)
             .await
             .map_err(ApiError::internal)?;
@@ -153,7 +253,7 @@ impl Gateway {
         while let Some(row) = candidates.next().await {
             if let Ok(row) = row {
                 let detail = &row["host"];
-                if same_host(detail, host) {
+                if same_host(detail, host) && !gateway_address_changed(detail, host) {
                     if detail["paired"] == "Paired" {
                         return Ok(detail.clone());
                     }
@@ -176,7 +276,7 @@ impl Gateway {
         }
         let added: Value = serde_json::from_slice(&bytes).map_err(|_| gateway_unavailable())?;
         let detail = &added["host"];
-        if !same_host(detail, host) {
+        if !same_host(detail, host) || gateway_address_changed(detail, host) {
             return Err(ApiError::conflict("网关识别到的主机与当前 Sunshine 不一致"));
         }
         Ok(detail.clone())
@@ -188,8 +288,11 @@ impl Gateway {
         host: &PublicHost,
         id: u32,
         original: &Value,
-    ) -> ApiResult<()> {
+    ) -> ApiResult<Option<String>> {
         let device = self.config.pair_device_name.as_deref().unwrap_or("roth");
+        let mut identity = [0; 8];
+        getrandom::fill(&mut identity).map_err(ApiError::internal)?;
+        let client_name = format!("Hub 网页串流 ({})", hex::encode(identity));
         let original: HashSet<_> = pending_rows(original)
             .filter_map(|row| row["id"].as_str())
             .collect();
@@ -219,7 +322,7 @@ impl Gateway {
                         .submit(
                             host,
                             json!({
-                                "pairing_id": request_id, "pin": pin, "name": "Hub 网页串流"
+                                "pairing_id": request_id, "pin": pin, "name": client_name
                             }),
                         )
                         .await
@@ -240,7 +343,18 @@ impl Gateway {
         if result["Paired"]["paired"] != "Paired" || !same_host(&result["Paired"], host) {
             return Err(ApiError::conflict("网页串流网关配对未完成，请重试"));
         }
-        Ok(())
+        // The name ties the new Sunshine UUID to the PIN request we approved.
+        // A gateway can still stream if its Sunshine version does not expose the UUID.
+        let Ok(clients) = management::paired_clients(pairing, host).await else {
+            return Ok(None);
+        };
+        let mut matching = clients
+            .into_iter()
+            .filter(|client| client.name.as_deref() == Some(&client_name));
+        let found = matching
+            .next()
+            .and_then(|client| client.uuid.filter(|id| !id.is_empty()));
+        Ok(found.filter(|_| matching.next().is_none()))
     }
 
     fn request(
@@ -323,4 +437,41 @@ fn gateway_host_id(detail: &Value) -> Option<u32> {
 
 fn pending_rows(data: &Value) -> impl Iterator<Item = &Value> {
     data["pairings"].as_array().into_iter().flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn saved_gateway_ids_are_compatible_without_granting_unverified_cleanup() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("web-stream-hosts.json");
+        config::write_json(
+            &path,
+            &json!({
+                "existing-host": 1,
+                "new-host": {"gateway_id": 2, "client_id": "sunshine-client-id"}
+            }),
+        )
+        .unwrap();
+        let gateway = Gateway::load(
+            WebStreamConfig {
+                port: 8790,
+                auth_header: format!("X-Hub-Stream-{}", "a".repeat(48)),
+                hosts: BTreeMap::from([("configured-host".into(), 3)]),
+                pair_device_name: None,
+            },
+            path,
+        )
+        .unwrap();
+
+        assert_eq!(gateway.host_id(1).as_deref(), Some("existing-host"));
+        assert!(gateway.available("existing-host"));
+        assert!(!gateway.owns_client("existing-host", "sunshine-client-id"));
+        assert!(gateway.owns_client("new-host", "sunshine-client-id"));
+        assert!(!gateway.owns_client("new-host", "other-client-id"));
+        assert_eq!(gateway.host_id(3).as_deref(), Some("configured-host"));
+        assert!(!gateway.owns_client("configured-host", "sunshine-client-id"));
+    }
 }

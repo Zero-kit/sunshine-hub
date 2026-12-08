@@ -186,19 +186,16 @@ impl StreamApp {
         let Self {
             gateway_host,
             app_id,
-            title,
+            ..
         } = self;
-        let mut url = format!(
-            "{WATCH}/stream.html?hostId={gateway_host}&appId={app_id}&{}&language=zh-CN",
+        let launch = pages
+            .issue(&host.id, app_id)
+            .await
+            .map_err(ApiError::internal)?;
+        let url = format!(
+            "{WATCH}/stream.html?hostId={gateway_host}&appId={app_id}&{}&language=zh-CN&hubLaunch={launch}",
             options.player_query()
         );
-        if title.eq_ignore_ascii_case("Desktop") {
-            let launch = pages
-                .issue(&host.id, app_id)
-                .await
-                .map_err(ApiError::internal)?;
-            url.push_str(&format!("&hubLaunch={launch}"));
-        }
         Response::builder()
             .status(StatusCode::SEE_OTHER)
             .header(header::LOCATION, url)
@@ -298,10 +295,11 @@ impl WebStreamConfig {
             })
             .ok_or_else(|| {
                 ApiError::conflict(if options.app.is_some() {
-                    "Sunshine 应用列表中找不到所选应用，请刷新列表"
+                    "Sunshine 应用列表中找不到所选应用。"
                 } else {
-                    "Sunshine 应用列表中找不到 Desktop，请从「应用」选择"
+                    "Sunshine 应用列表中找不到 Desktop。"
                 })
+                .with_code("stream_app_not_found")
             })?;
         let app_id = app["app_id"]
             .as_u64()
@@ -320,12 +318,18 @@ impl WebStreamConfig {
 
     async fn apps(&self, host: &PublicHost, gateway_host: u32) -> ApiResult<Value> {
         if !host.online {
-            return Err(ApiError::conflict("Sunshine 主机已离线"));
+            return Err(ApiError::conflict("Sunshine 主机已离线").with_code("sunshine_offline"));
         }
         let info = self
             .get_json(&format!("{WATCH}/api/host?host_id={gateway_host}"))
             .await
-            .map_err(|error| error.with_code("gateway_host_unavailable"))?;
+            .map_err(|error| error.with_code("gateway_unavailable"))?;
+        if gateway_address_changed(&info["host"], host) {
+            return Err(
+                ApiError::conflict("Sunshine 地址已变化，请修复网页串流配对")
+                    .with_code("gateway_address_changed"),
+            );
+        }
         if !info["host"]["unique_id"]
             .as_str()
             .is_some_and(|id| id.eq_ignore_ascii_case(&host.id))
@@ -340,7 +344,8 @@ impl WebStreamConfig {
 
         let data = self
             .get_json(&format!("{WATCH}/api/apps?host_id={gateway_host}"))
-            .await?;
+            .await
+            .map_err(|error| error.with_code("gateway_unavailable"))?;
         let rows = data["apps"].as_array().ok_or_else(gateway_unavailable)?;
         let apps: Vec<_> = rows
             .iter()
@@ -378,10 +383,13 @@ impl WebStreamConfig {
         &self,
         mut request: Request,
         lease: Option<SessionLease>,
+        transport: Option<std::sync::Arc<()>>,
     ) -> ApiResult<Response> {
         let path = request.uri().path();
         let method = request.method().clone();
         let web_socket = path == "/watch/api/host/stream/web_socket";
+        let transport_entry =
+            web_socket || (path == "/watch/api/host/stream/webrtc" && method == Method::POST);
         if !allowed(&method, path) {
             return Err(ApiError::new(StatusCode::NOT_FOUND, "网页串流资源不存在"));
         }
@@ -401,7 +409,12 @@ impl WebStreamConfig {
         let upgrading = web_socket.then(|| upgrade::on(&mut request));
         let mut target = hyper::Request::builder()
             .method(method)
-            .uri(uri.as_str())
+            // hubPage is local to Hub. Both transport entry points are queryless upstream.
+            .uri(if transport_entry {
+                uri.path()
+            } else {
+                uri.as_str()
+            })
             .header(header::HOST, self.address().to_string())
             .header(&self.auth_header, IDENTITY);
         for name in [header::ACCEPT, header::CONTENT_TYPE, header::IF_MATCH] {
@@ -440,6 +453,7 @@ impl WebStreamConfig {
             let client = upgrading.ok_or_else(gateway_unavailable)?;
             let server = upgrade::on(&mut upstream);
             tokio::spawn(async move {
+                let _transport = transport;
                 if let Ok((client, server)) = tokio::try_join!(client, server) {
                     let mut client = TokioIo::new(client);
                     let mut server = TokioIo::new(server);
@@ -578,6 +592,16 @@ fn allowed(method: &Method, path: &str) -> bool {
 
 fn gateway_unavailable() -> ApiError {
     ApiError::upstream("无法连接本机 Web 串流网关，请确认 Moonlight Web 正在运行")
+}
+
+fn gateway_address_changed(detail: &Value, host: &PublicHost) -> bool {
+    detail["address"]
+        .as_str()
+        .and_then(|address| address.parse::<std::net::Ipv4Addr>().ok())
+        .is_some_and(|address| address != host.ip)
+        || detail["http_port"]
+            .as_u64()
+            .is_some_and(|port| port != u64::from(host.http_port))
 }
 
 fn is_desktop(app: &Value) -> bool {

@@ -2,6 +2,7 @@
 
 import argparse
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import hashlib
 import hmac
@@ -25,6 +26,8 @@ STATIC = Path(__file__).resolve().parents[1] / "static"
 HOST_ID = "fixture-id"
 PAIR_ID = "0123456789abcdef0123456789abcdef"
 GATEWAY_PAIR_ID = "1123456789abcdef0123456789abcdef"
+GATEWAY_CLIENT_ID = "27aa1285-78dc-4db1-bf45-f2dfd7ca3f4a"
+REPAIRED_CLIENT_ID = "289732e6-e076-4b39-a821-80c7dfcf0c12"
 WEB_PAIR = f"/api/hosts/{HOST_ID}/web-stream/pair"
 WEB_APPS = f"/api/hosts/{HOST_ID}/web-stream/apps"
 PAIR_PATH = f"/api/hosts/{HOST_ID}/pairings"
@@ -63,13 +66,17 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond(b'<root status_code="200"><hostname>Sunshine fixture</hostname>'
                                 b'<uniqueid>fixture-id</uniqueid><state>'
                                 + getattr(self.server, "stream_state", b"SUNSHINE_SERVER_FREE")
-                                + b'</state><currentgame>123</currentgame></root>')
+                                + b'</state><currentgame>'
+                                + str(getattr(self.server, "current_game", 123)).encode()
+                                + b'</currentgame></root>')
         self.server.requests.append((self.command, self.path, self.headers.get("Authorization")))
         if self.path == "/api/pin" and not self.server.initialized:
             return self.respond(b"", 307, {"Location": "/welcome"})
         if self.headers.get("Authorization") != AUTH:
             return self.respond({}, 401)
         if urlsplit(self.path).path == "/api/browse":
+            if getattr(self.server, "cursor_browse_failed", False):
+                return self.respond({}, 503)
             parent = parse_qs(urlsplit(self.path).query)["path"][0]
             return self.respond({"path": parent, "entries": getattr(self.server, "cursor_reports", [])})
         if self.path == "/api/apps":
@@ -124,6 +131,9 @@ class Fixture(BaseHTTPRequestHandler):
         if body.get("pairing_id") == GATEWAY_PAIR_ID:
             approved = body.get("pin") == "0007" and self.server.gateway_request
             if approved:
+                identity = GATEWAY_CLIENT_ID if self.server.gateway_add_count == 1 else REPAIRED_CLIENT_ID
+                self.server.clients.append({"uuid": identity, "name": body["name"], "enabled": True})
+                self.server.gateway_request = False
                 self.server.gateway_approved.set()
             return self.respond({"status": approved})
         self.respond({"status": body == {"pairing_id": PAIR_ID, "pin": "0042", "name": "Living room"}})
@@ -144,17 +154,21 @@ class Fixture(BaseHTTPRequestHandler):
 class GatewayFixture(Fixture):
     protocol_version = "HTTP/1.1"
 
-    def detail(self):
-        return {"host_id": 1, "unique_id": HOST_ID,
+    def detail(self, host_id):
+        return {"host_id": host_id, "unique_id": HOST_ID, "address": self.server.addresses[host_id],
+                "http_port": 47989,
                 "paired": "Paired" if self.server.sunshine.gateway_approved.is_set() else "NotPaired"}
 
     def do_GET(self):
         route = urlsplit(self.path).path
         if route == "/watch/api/hosts":
-            hosts = [{"host_id": 1}] if self.server.added else []
+            hosts = [{"host_id": host_id} for host_id in self.server.addresses]
             return self.respond(json.dumps({"hosts": hosts}).encode() + b"\n")
         if route == "/watch/api/host":
-            return self.respond({"host": self.detail()})
+            host_id = int(parse_qs(urlsplit(self.path).query)["host_id"][0])
+            return self.respond({"host": self.detail(host_id)})
+        if route == "/watch/api/role":
+            return self.respond({"role": "fixture"}) if self.server.ready else self.respond({}, 503)
         if route == "/watch/api/apps":
             return self.respond({"apps": [{"title": "Desktop", "app_id": 123},
                                           {"title": "Fixture Game", "app_id": 456}]})
@@ -166,20 +180,34 @@ class GatewayFixture(Fixture):
             self.send_header("Connection", "Upgrade")
             self.send_header("Sec-WebSocket-Accept", accept.decode())
             self.end_headers()
+            if getattr(self.server, "hold_socket", False):
+                assert not urlsplit(self.path).query
+                self.connection.settimeout(18)
+                self.connection.recv(1)
             self.close_connection = True
             return
         self.respond({}, 404)
 
     def do_POST(self):
         assert self.headers["X-Hub-Stream-" + "a" * 48] == "Hub-Web"
+        if self.path == "/watch/api/host/stream/webrtc":
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.server.rtc_live = True
+            return self.respond(b"fixture-sdp", 201, {"Location": self.path + "/42",
+                                                    "Content-Type": "application/sdp"})
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/watch/api/host":
+            if getattr(self.server, "fail_add", False):
+                return self.respond({}, 503)
             assert body == {"address": "127.0.0.1", "http_port": 47989}
-            assert not self.server.added
-            self.server.added = True
-            return self.respond({"host": self.detail()})
+            assert body["address"] not in self.server.addresses.values()
+            host_id = len(self.server.addresses) + 1
+            self.server.addresses[host_id] = body["address"]
+            self.server.sunshine.gateway_add_count = host_id
+            self.server.sunshine.gateway_approved.clear()
+            return self.respond({"host": self.detail(host_id)})
         if self.path == "/watch/api/pair":
-            assert body == {"host_id": 1}
+            assert body == {"host_id": len(self.server.addresses)}
             self.server.sunshine.gateway_request = True
             self.send_response(200)
             self.send_header("Content-Type", "application/x-ndjson")
@@ -190,17 +218,25 @@ class GatewayFixture(Fixture):
             self.wfile.write(b'"0007"}\n')
             self.wfile.flush()
             assert self.server.sunshine.gateway_approved.wait(8), "Hub did not approve the gateway PIN"
-            self.wfile.write(json.dumps({"Paired": self.detail()}).encode() + b"\n")
+            self.wfile.write(json.dumps({"Paired": self.detail(body["host_id"])}).encode() + b"\n")
             self.close_connection = True
             return
         self.respond({}, 404)
+
+    def do_PATCH(self):
+        assert self.path == "/watch/api/host/stream/webrtc/42"
+        assert self.headers["Content-Type"] == "application/trickle-ice-sdpfrag"
+        self.server.rtc_checked.set()
+        if self.server.rtc_live:
+            return self.respond(b"", 204)
+        self.respond(b"stream not found", 404)
 
 class SunshineTLS(ThreadingHTTPServer):
     def __init__(self, address, handler):
         super().__init__(address, handler)
         self.requests = []
         self.initialized = True
-        self.clients = [{"enabled": True}]
+        self.clients = []
         self.apps = [{"name": "Desktop", "image-path": "desktop.png", "wait-all": False}]
         self.stream_config = {"max_bitrate": "12345", "hevc_mode": "0", "port": "47989",
                               "global_prep_cmd": '[{"do":"echo test"}]'}
@@ -232,15 +268,15 @@ def background(server):
             thread.join(timeout=5)
 
 
-def request(port, path, auth=None, *, body=None, method=None, headers=None, tls=False, raw_response=False):
+def request(port, path, auth=None, *, body=None, method=None, headers=None, tls=False, raw_response=False, timeout=5):
     headers = {"X-Hub-Request": "1", **(headers or {})}
     if auth is not None:
         headers["Authorization"] = auth
     if body is not None:
         headers["Content-Type"] = "application/json"
-    client = (http.client.HTTPSConnection("127.0.0.1", port, timeout=5,
+    client = (http.client.HTTPSConnection("127.0.0.1", port, timeout=timeout,
                                           context=ssl._create_unverified_context())
-              if tls else http.client.HTTPConnection("127.0.0.1", port, timeout=5))
+              if tls else http.client.HTTPConnection("127.0.0.1", port, timeout=timeout))
     with contextlib.closing(client):
         client.request(method or ("POST" if body is not None else "GET"), path,
                        json.dumps(body) if body is not None else None, headers)
@@ -555,7 +591,9 @@ def verify_sunshine_setup(binary, directory):
     with background(ThreadingHTTPServer(("127.0.0.1", 47989), Fixture)) as discovery:
         with (background(SunshineTLS(("127.0.0.1", 47990), Fixture)) as sunshine,
               background(ThreadingHTTPServer(("127.0.0.1", 0), GatewayFixture)) as gateway):
-            gateway.added, gateway.sunshine = False, sunshine
+            gateway.addresses, gateway.sunshine = {}, sunshine
+            gateway.ready = False
+            gateway.rtc_checked = threading.Event()
             sunshine.gateway_approved = threading.Event()
             config.write_text(json.dumps({"bind": "127.0.0.1", "port": port,
                                           "networks": ["127.0.0.1/32"], "scan": False, "mdns": False,
@@ -563,6 +601,9 @@ def verify_sunshine_setup(binary, directory):
                                                          "auth_header": "X-Hub-Stream-" + "a" * 48}}))
             sunshine.context, sunshine.initialized = tls, False
             with hub([binary], env, port):
+                assert request(port, "/api/hosts", auth)[1]["gateway_status"] in ("starting", "unavailable")
+                gateway.ready = True
+                wait_for(lambda: request(port, "/api/hosts", auth)[1]["gateway_status"] == "ready")
                 remote = {"Host": f"hub.local:{port}", "Origin": f"http://hub.local:{port}"}
                 assert request(port, "/api/hosts", auth, body={"address": "127.0.0.1"})[0] == 200
                 status, settings = request(port, SETTINGS, auth, headers=remote)
@@ -589,25 +630,44 @@ def verify_sunshine_setup(binary, directory):
                     ("POST", "/api/password", None)]
                 assert request(port, WEB_PAIR, body={})[0] == 401
                 assert request(port, WEB_PAIR, auth, body={}, headers={**remote, "Origin": "http://other.invalid"})[0] == 403
-                assert request(port, WEB_APPS, auth)[0] == 409
+                status, error = request(port, WEB_APPS, auth)
+                assert status == 409 and error["code"] == "gateway_pairing_required"
+                unpaired_launch = f"/watch/desktop/{HOST_ID}"
+                status, error = request(port, unpaired_launch, auth)
+                assert status == 404 and error["code"] == "gateway_pairing_required"
+                status, _, page = request(port, unpaired_launch, auth,
+                                          headers={"Accept": "text/html"}, raw_response=True)
+                assert status == 404 and b'id="player-repair" type="button" >' in page
                 host = request(port, "/api/hosts", auth)[1]["hosts"][0]
                 assert host["web_stream_configured"] and not host.get("web_stream")
                 assert request(port, WEB_PAIR, auth, body={}, headers=remote) == (200, {"ok": True})
                 assert request(port, WEB_APPS, auth) == (200, {"apps": [
                     {"title": "Desktop", "app_id": 123}, {"title": "Fixture Game", "app_id": 456}]})
-                assert json.loads((directory / "web-stream-hosts.json").read_text()) == {HOST_ID: 1}
+                mappings = directory / "web-stream-hosts.json"
+                assert json.loads(mappings.read_text()) == {
+                    HOST_ID: {"gateway_id": 1, "client_id": GATEWAY_CLIENT_ID}}
                 assert request(port, WEB_PAIR, auth, body={}) == (200, {"ok": True})
+                assert json.loads(mappings.read_text())[HOST_ID]["client_id"] == GATEWAY_CLIENT_ID
                 host = request(port, "/api/hosts", auth)[1]["hosts"][0]
                 assert host["web_stream"]
+                missing_app = f"/watch/desktop/{HOST_ID}?app=999999"
+                assert request(port, missing_app, auth)[1]["code"] == "stream_app_not_found"
+                status, _, page = request(port, missing_app, auth,
+                                          headers={"Accept": "text/html"}, raw_response=True)
+                assert status == 409 and b"__HUB_" not in page
+                assert f'href="/?choose-app={HOST_ID}" >'.encode() in page
+                assert b'id="player-retry" type="button" hidden' in page
+                assert request(port, "/components.css", auth, raw_response=True)[1]["Content-Type"].startswith("text/css")
                 launch = f"/watch/desktop/{HOST_ID}?app=456&fps=120&bitrate=25000&hdr=true&transport=websocket"
                 status, headers, _ = request(port, launch, auth, raw_response=True)
                 params = parse_qs(urlsplit(headers["Location"]).query)
-                assert status == 303 and params["appId"] == ["456"] and "hubLaunch" not in params
+                assert status == 303 and params["appId"] == ["456"] and re.fullmatch(r"[0-9a-f]{32}", params["hubLaunch"][0])
                 assert (params["fps"], params["bitrate"], params["hdr"], params["dataTransport"]) == (
                     ["120"], ["25000"], ["true"], ["websocket"])
                 verify_automatic_mouse(port, auth, sunshine, discovery, directory)
                 verify_management(port, auth, sunshine, discovery)
-                verify_page_close(port, auth, sunshine, discovery)
+                verify_page_close(port, auth, sunshine, discovery, gateway)
+                verify_gateway_address_change(port, auth, gateway, mappings)
                 preferences = {"scan": False, "mdns": False, "networks": ["127.0.0.2"]}
                 assert request(port, "/api/discovery", auth, body=preferences)[0] == 200
                 hosts = request(port, "/api/hosts", auth)[1]["hosts"]
@@ -676,6 +736,26 @@ def verify_management(port, auth, sunshine, discovery):
     assert any(path == "/api/apps/close" for _, path, _ in sunshine.requests)
     hosts = request(port, "/api/hosts", auth)[1]["hosts"]
     assert next(host for host in hosts if host["id"] == HOST_ID)["state"] == "free"
+
+    confirmed_end = end_session + "?confirm=1"
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    close_received = threading.Event()
+    sunshine.on_close_app = close_received.set
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(request, port, confirmed_end, auth, body={}, timeout=20)
+        assert close_received.wait(3)
+        assert not pending.done()
+        assert request(port, confirmed_end, auth, body={})[0] == 409
+        discovery.stream_state = b"SUNSHINE_SERVER_FREE"
+        assert pending.result() == (200, {"ok": True, "state": "free"})
+    assert sum(path == "/api/apps/close" for _, path, _ in sunshine.requests) == 2
+    assert request(port, confirmed_end, auth, body={}) == (200, {"ok": True, "state": "free"})
+    assert sum(path == "/api/apps/close" for _, path, _ in sunshine.requests) == 2
+
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    assert request(port, confirmed_end, auth, body={}, timeout=20) == (200, {"ok": True, "state": "busy"})
+    discovery.stream_state = b"SUNSHINE_SERVER_FREE"
+    sunshine.on_close_app = lambda: setattr(discovery, "stream_state", b"SUNSHINE_SERVER_FREE")
     sunshine.drop_restart_response = True
     status, response = request(port, restart, auth, body={})
     assert status == 502 and response["code"] == "sunshine_restart_unconfirmed"
@@ -683,7 +763,7 @@ def verify_management(port, auth, sunshine, discovery):
     wait_for(lambda: restart_status() == "reachable", wait_seconds=8)
 
 
-def verify_page_close(port, auth, sunshine, discovery):
+def verify_page_close(port, auth, sunshine, discovery, gateway):
     authority = f"hub.local:{port}"
     remote = {"Host": authority}
     http_origin = {**remote, "Origin": f"http://{authority}"}
@@ -698,8 +778,9 @@ def verify_page_close(port, auth, sunshine, discovery):
     assert request(port, socket_path, headers={**session, **upgrade, "Origin": "http://other.invalid"})[0] == 403
     assert request(port, socket_path, headers={**session, **upgrade}, raw_response=True)[0] == 101
 
-    def launch():
-        status, headers, _ = request(port, f"/watch/desktop/{HOST_ID}", headers=session, raw_response=True)
+    def launch(app=None):
+        path = f"/watch/desktop/{HOST_ID}" + (f"?app={app}" if app is not None else "")
+        status, headers, _ = request(port, path, headers=session, raw_response=True)
         assert status == 303
         return headers["Location"]
 
@@ -739,18 +820,92 @@ def verify_page_close(port, auth, sunshine, discovery):
                    headers={**session, **beacon, "Sec-Fetch-Site": "cross-site"})[0] == 403
     assert request(port, "/api/stream-pages/leave", body={"page": refreshed, "connected": True},
                    headers=beacon)[0] == 401
+    close_app = sunshine.on_close_app
+    delayed_close = None
+
+    def finish_after_response():
+        nonlocal delayed_close
+        delayed_close = threading.Timer(2, close_app)
+        delayed_close.start()
+
+    sunshine.on_close_app = finish_after_response
     leave(refreshed, headers=beacon)
     leave(refreshed)
     assert host_record()["stream_cleanup"] == "waiting"
-    wait_for(lambda: ends_issued() == initial + 1, wait_seconds=8)
+    wait_for(lambda: host_record().get("stream_cleanup") == "requested", wait_seconds=8)
+    assert ends_issued() == initial + 1 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+    wait_for(lambda: host_record()["state"] == "free" and "stream_cleanup" not in host_record())
+    delayed_close.join()
+    sunshine.on_close_app = close_app
+
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    discovery.current_game = 456
+    game = open_page(launch(app=456))
+    assert request(port, "/api/stream-pages/touch", body={"page": game, "connected": True},
+                   headers=session) == (200, {"ok": True})
+    leave(game, connected=False)
+    wait_for(lambda: ends_issued() == initial + 2, wait_seconds=8)
     assert discovery.stream_state == b"SUNSHINE_SERVER_FREE"
     wait_for(lambda: host_record()["state"] == "free" and "stream_cleanup" not in host_record())
 
     discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    socket_page, rtc_page = open_page(launch(app=456)), open_page(launch(app=456))
+    gateway.hold_socket = True
+    try:
+        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
+            conn.request("GET", f"{socket_path}?hubPage={socket_page}", headers={**session, **upgrade})
+            with conn.getresponse() as response:
+                assert response.status == 101
+                rtc_path = f"/watch/api/host/stream/webrtc?hubPage={rtc_page}"
+                assert request(port, rtc_path, body={"sdp": "fixture"}, headers=session)[0] == 201
+                leave(socket_page)
+                leave(rtc_page)
+                assert gateway.rtc_checked.wait(3)
+                time.sleep(5.4)
+                assert ends_issued() == initial + 2 and "stream_cleanup" not in host_record()
+                conn.sock.shutdown(socket.SHUT_RDWR)
+        assert ends_issued() == initial + 2 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+    finally:
+        gateway.hold_socket = False
+        gateway.rtc_live = False
+    wait_for(lambda: ends_issued() == initial + 3, wait_seconds=13)
+    wait_for(lambda: host_record()["state"] == "free" and "stream_cleanup" not in host_record())
+
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
     sunshine.clients.append({"enabled": True})
-    leave(open_page(launch()))
+    leave(open_page(launch(app=456)))
     wait_for(lambda: host_record().get("stream_cleanup") == "retained", wait_seconds=8)
-    assert ends_issued() == initial + 1 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+    assert host_record()["stream_cleanup_reason"] == "multiple_clients"
+    assert ends_issued() == initial + 3 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+
+    # A different certificate can have the same display name as the gateway.
+    sunshine.clients[:] = [{**sunshine.clients[0], "uuid": "85d86d0c-7e4e-4d6c-9624-dacdfb05a039"}]
+    leave(open_page(launch(app=456)))
+    wait_for(lambda: host_record().get("stream_cleanup_reason") == "client_unverified", wait_seconds=8)
+    assert ends_issued() == initial + 3 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+
+
+def verify_gateway_address_change(port, auth, gateway, mappings):
+    gateway.addresses[1] = "127.0.0.8"
+    launch = f"/watch/desktop/{HOST_ID}?app=456"
+    assert request(port, WEB_APPS, auth)[1]["code"] == "gateway_address_changed"
+    assert request(port, launch, auth)[1]["code"] == "gateway_address_changed"
+    status, headers, page = request(port, launch, auth, headers={"Accept": "text/html"}, raw_response=True)
+    assert status == 409 and headers["Content-Type"].startswith("text/html")
+    assert '修复网页串流配对'.encode() in page and b"__HUB_" not in page
+    assert request(port, "/watch/hub-player-error.js", auth)[0] == 200
+    before_repair = mappings.read_bytes()
+    gateway.fail_add = True
+    try:
+        assert request(port, WEB_PAIR, auth, body={})[0] == 502
+        assert mappings.read_bytes() == before_repair
+    finally:
+        gateway.fail_add = False
+    assert request(port, WEB_PAIR, auth, body={}) == (200, {"ok": True})
+    assert gateway.addresses == {1: "127.0.0.8", 2: "127.0.0.1"}
+    assert json.loads(mappings.read_text())[HOST_ID] == {"gateway_id": 2, "client_id": REPAIRED_CLIENT_ID}
+    status, headers, _ = request(port, launch, auth, raw_response=True)
+    assert status == 303 and parse_qs(urlsplit(headers["Location"]).query)["hostId"] == ["2"]
 
 
 def verify_automatic_mouse(port, auth, sunshine, discovery, directory):
@@ -797,12 +952,18 @@ def verify_automatic_mouse(port, auth, sunshine, discovery, directory):
     report("game", now, bytes(32))
     assert request(port, player, auth)[1]["mode"] is None
     report("game", now)
-    wait_for(lambda: request(port, player, auth)[1]["mode"] == "game")
+    wait_for(lambda: request(port, player, auth)[1]["checked_before_request_ms"] is not None)
     report("desktop", now + 1)
     wait_for(lambda: request(port, player, auth)[1]["mode"] == "desktop")
+    sunshine.cursor_browse_failed = True
+    wait_for(lambda: request(port, player, auth)[1] == {
+        "enabled": True, "mode": "desktop", "checked_before_request_ms": None})
+    sunshine.cursor_browse_failed = False
+    wait_for(lambda: request(port, player, auth)[1]["checked_before_request_ms"] is not None)
     report("game", now)
     time.sleep(.15)
-    assert request(port, player, auth)[1]["mode"] == "desktop"
+    assert request(port, player, auth)[1] == {
+        "enabled": True, "mode": "desktop", "checked_before_request_ms": None}
     assert request(port, endpoint, auth, body={"enabled": False}) == (
         200, {"enabled": False, "mode": None})
     assert not sunshine.apps[0]["detached"] and not sunshine.apps[0]["prep-cmd"]

@@ -1,8 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { desktopPointer, gameMouse } from "../static/player-game-mouse.js";
+import { automaticCursorState, desktopPointer, gameMouse } from "../static/player-game-mouse.js";
 
-function player(request, initialMode = "follow") {
+function player(request, initialMode = "follow", stable) {
   const document = new EventTarget();
   document.pointerLockElement = null;
   const surface = { requestPointerLock: request };
@@ -22,6 +22,7 @@ function player(request, initialMode = "follow") {
     setMode: (next) => { mode = next; modes.push(next); },
     send: (x, y) => movements.push([x, y]),
     announce: (state) => states.push(state),
+    stable,
     now: () => time,
   });
   return { mouse, document, surface, changeLock, states, modes, movements,
@@ -134,6 +135,76 @@ test("each pointer lock drops the recenter burst and preserves the first later m
     mouse.move(recenter);
   }
   assert.deepEqual(movements, [[-13, 6], [-13, 6]]);
+});
+
+test("a delayed coordinate jump is dropped while a real fast turn is preserved", async () => {
+  let stable = true;
+  const { mouse, surface, changeLock, movements, advance } = player(async () => {}, "follow", () => stable);
+  await mouse.enable();
+  changeLock(surface);
+  mouse.move({ clientX: 90, clientY: 150, movementX: 0, movementY: 0 });
+  advance(125);
+  mouse.move({ clientX: 460, clientY: 320, movementX: 370, movementY: 170 });
+  mouse.move({ clientX: 460, clientY: 320, movementX: 375, movementY: -60 });
+  stable = false;
+  mouse.move({ clientX: 460, clientY: 320, movementX: 3, movementY: 2 });
+  stable = true;
+  mouse.move({ clientX: 460, clientY: 320, movementX: 3, movementY: 2 });
+  assert.deepEqual(movements, [[375, -60], [3, 2]]);
+});
+
+test("losing the host cursor state immediately prevents new capture and then releases the mode", () => {
+  let now = 0;
+  const mouse = automaticCursorState(() => now);
+  assert.equal(mouse.update("game"), "game");
+  assert.equal(mouse.canCapture(), true);
+  assert.equal(mouse.update("unknown"), "game");
+  assert.equal(mouse.canCapture(), false);
+  now += 1000;
+  assert.equal(mouse.update(null), "game");
+  assert.equal(mouse.update("game"), "game");
+  assert.equal(mouse.canCapture(), true);
+  assert.equal(mouse.update(null), "game");
+  now += 1500;
+  assert.equal(mouse.update(null), "unavailable");
+  assert.equal(mouse.canCapture(), false);
+  assert.equal(mouse.update("desktop"), "desktop");
+  assert.equal(mouse.canCapture(), false);
+  assert.equal(mouse.update("game"), "game");
+  mouse.reset();
+  assert.equal(mouse.update(null), null);
+  assert.equal(mouse.canCapture(), false);
+});
+
+test("an action in desktop mode holds absolute moves until a later cursor check", () => {
+  let now = 0;
+  const mouse = automaticCursorState(() => now);
+  assert.equal(mouse.canSendAbsolute(), false);
+  mouse.update("desktop");
+  assert.equal(mouse.canSendAbsolute(), true);
+  mouse.remoteAction(false);
+  assert.equal(mouse.canSendAbsolute(), true);
+  mouse.remoteAction();
+  assert.equal(mouse.canSendAbsolute(), false);
+  now = 320;
+  mouse.update("desktop", 100);
+  assert.equal(mouse.canSendAbsolute(), false);
+  assert.equal(mouse.canSendAbsolute(true), true);
+  mouse.update("desktop", null);
+  assert.equal(mouse.canSendAbsolute(true), false);
+  mouse.update("desktop", 300);
+  assert.equal(mouse.canSendAbsolute(), true);
+
+  mouse.remoteAction();
+  assert.equal(mouse.update("game", null), "desktop");
+  assert.equal(mouse.canCapture(), false);
+  mouse.update("game", 320);
+  assert.equal(mouse.canSendAbsolute(), false);
+  assert.equal(mouse.canCapture(), true);
+  mouse.update("desktop", 320);
+  assert.equal(mouse.canSendAbsolute(), true);
+  mouse.remoteAction(false);
+  assert.equal(mouse.canSendAbsolute(), false);
 });
 
 test("browser window geometry changes defer capture and stationary desktop events are ignored", () => {

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { networkReadout, receiveVideo } from "../static/player-network.js";
+import { networkReadout, networkSampler, receiveVideo } from "../static/player-network.js";
 
 function media(channel, bytes) {
   const packet = new Uint8Array(6 + bytes);
@@ -62,4 +62,60 @@ test("omits metrics the transport did not report", () => {
     detail: "WebRTC",
     variation: null,
   });
+});
+
+test("discards an old connection's late reply and samples the replacement transport", async () => {
+  let resolveOld;
+  const oldReply = new Promise((resolve) => { resolveOld = resolve; });
+  const socket = Object.assign(new EventTarget(), { binaryType: "arraybuffer", readyState: 1 });
+  const stream = { transport: { ws: socket, getStats: () => oldReply } };
+  const draws = [];
+  const sampler = networkSampler({ getStream: () => stream, paint: (value) => draws.push(value) });
+  const oldSample = sampler.update();
+  await sampler.update();
+  assert.deepEqual(draws, [null]);
+
+  stream.transport = {
+    peer: { connectionState: "connected" },
+    getStats: async () => ({ codec: "av1", currentFps: 60 }),
+  };
+  await sampler.update();
+  const fresh = { metrics: [["浏览器视频帧率", "60 帧/秒"]], detail: "WebRTC · AV1", variation: null };
+  assert.deepEqual(draws, [null, null, fresh]);
+  resolveOld({ relayToClientRttMs: 37 });
+  await oldSample;
+  assert.deepEqual(draws, [null, null, fresh]);
+
+  stream.transport.peer.connectionState = "disconnected";
+  await sampler.update();
+  assert.equal(draws.at(-1), null);
+  stream.transport.peer.connectionState = "connected";
+  await sampler.update();
+  assert.deepEqual(draws.at(-1), fresh);
+  sampler.stop();
+});
+
+test("clears stale data while a sample stalls and ignores replies after stopping", async () => {
+  let now = 0;
+  let statsCalls = 0;
+  let resolveStats;
+  const stalled = new Promise((resolve) => { resolveStats = resolve; });
+  const stream = { transport: {
+    peer: { connectionState: "connected" },
+    getStats: () => ++statsCalls === 1 ? { currentFps: 45 } : stalled,
+  } };
+  const draws = [];
+  const sampler = networkSampler({ getStream: () => stream, paint: (value) => draws.push(value), now: () => now });
+  await sampler.update();
+  assert.equal(draws.at(-1).metrics[0][1], "45 帧/秒");
+  now = 1000;
+  const pending = sampler.update();
+  now = 4000;
+  await sampler.update();
+  assert.equal(statsCalls, 2);
+  assert.equal(draws.at(-1), null);
+  sampler.stop();
+  resolveStats({ currentFps: 60 });
+  await pending;
+  assert.equal(draws.at(-1), null);
 });

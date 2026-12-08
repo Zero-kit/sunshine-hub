@@ -5,6 +5,7 @@ use crate::{
     pairing::Pairing,
 };
 use hyper::Method;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -155,24 +156,19 @@ pub async fn end_session(pairing: &Pairing, host: &PublicHost) -> ApiResult<Valu
     )
 }
 
-pub async fn is_single_client(pairing: &Pairing, host: &PublicHost) -> ApiResult<bool> {
+#[derive(Deserialize)]
+pub struct PairedClient {
+    pub name: Option<String>,
+    pub uuid: Option<String>,
+    pub enabled: bool,
+}
+
+pub async fn paired_clients(pairing: &Pairing, host: &PublicHost) -> ApiResult<Vec<PairedClient>> {
     let result = pairing
         .management_call(host, Method::GET, "/api/clients/list", None)
         .await?;
-    // Sunshine closes the host application as a whole and does not list which
-    // of its paired clients is connected. Only automate on single-client hosts.
-    let Some(clients) = result["named_certs"].as_array() else {
-        return Ok(false);
-    };
-    let mut enabled = 0;
-    for client in clients {
-        match client["enabled"].as_bool() {
-            Some(true) => enabled += 1,
-            Some(false) => {}
-            None => return Ok(false),
-        }
-    }
-    Ok(enabled == 1)
+    serde_json::from_value(result["named_certs"].clone())
+        .map_err(|_| ApiError::upstream("Sunshine 未返回可识别的配对客户端列表"))
 }
 
 fn revision(value: &impl serde::Serialize) -> String {

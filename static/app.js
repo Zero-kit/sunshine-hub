@@ -1,12 +1,13 @@
 import { mountDropdowns } from "./dropdown.js";
-import { api, byId, confirmHostRemoval, updateMessage } from "./panel/shared.js";
-import { paintHostState, status } from "./panel/host-state.js";
+import { api, byId, confirmHostRemoval, pairWebStream, updateMessage } from "./panel/shared.js";
+import { paintHostState, status, streamCleanupMessage } from "./panel/host-state.js";
 import { bindDiscoverySettings, paintDiscoveryStatus } from "./panel/discovery.js";
 import { bindPairingDialogs } from "./panel/pairing.js";
 import { bindSunshineManagement } from "./panel/sunshine.js";
 
 const feedback = byId("feedback");
 const hostsPanel = byId("hosts");
+const hostSummary = document.querySelector(".summary");
 const hostTemplate = byId("host-template");
 const addDialog = byId("add-dialog");
 const hubAccountDialog = byId("hub-account-dialog");
@@ -29,6 +30,7 @@ const watchAppsDialog = byId("watch-apps-dialog");
 const watchAppsList = byId("watch-apps-list");
 const watchAppsMessage = byId("watch-apps-message");
 const watchAppsRepair = byId("watch-apps-repair");
+const watchAppsRetry = byId("watch-apps-retry");
 const scanButton = byId("scan");
 const logout = byId("logout");
 const time = new Intl.DateTimeFormat("zh-CN", { dateStyle: "short", timeStyle: "short" });
@@ -37,12 +39,14 @@ let resolutionHostId = null;
 let enableWatchHost = null;
 let watchPairing = false;
 let watchAppsRequest;
+let returnFromWatchApps;
 let accountLookup = null;
 let renaming = null;
 let hostRequest = 0;
 let refreshTimer = null;
 const streamChoices = new Map();
 const streamQualities = new Map();
+const cardHosts = new WeakMap();
 const dropdowns = mountDropdowns();
 
 function empty(title, description) {
@@ -178,21 +182,40 @@ function showFeedback(message) {
 function paintWatch(group, host) {
   group.dataset.streamHost = host.id;
   paintStreamChoice(group, host.id, streamChoice(host.id));
-  group.querySelector(".action-watch-apps").onclick = () => openWatchApps(host);
+  group.querySelector(".action-watch-apps").onclick = () => {
+    if (group.id !== "manage-watch") return openWatchApps(host);
+    const restore = sunshine.suspendForAppPicker();
+    if (restore) return openWatchApps(host, { restore });
+  };
 }
 
-async function openWatchApps(host) {
+async function openWatchApps(host, { sameTab = false, restore } = {}) {
   watchAppsRequest?.abort();
   const request = new AbortController();
   watchAppsRequest = request;
   watchAppsMessage.textContent = "正在读取应用…";
   watchAppsList.replaceChildren();
+  watchAppsRetry.hidden = true;
+  watchAppsRetry.onclick = () => openWatchApps(host, { sameTab });
   watchAppsRepair.hidden = true;
-  watchAppsRepair.onclick = () => {
-    watchAppsDialog.close();
-    openEnableWatch(host);
+  watchAppsRepair.disabled = false;
+  watchAppsRepair.onclick = async () => {
+    watchAppsRepair.disabled = true;
+    watchAppsMessage.textContent = "正在修复网页串流配对…";
+    try {
+      await pairWebStream(host.id);
+      scheduleHosts(0, true);
+      if (!request.signal.aborted) openWatchApps(host, { sameTab });
+    } catch (error) {
+      if (request.signal.aborted) return;
+      watchAppsMessage.textContent = error.message;
+      watchAppsRepair.disabled = false;
+    }
   };
-  if (!watchAppsDialog.open) watchAppsDialog.showModal();
+  if (!watchAppsDialog.open) {
+    returnFromWatchApps = restore;
+    watchAppsDialog.showModal();
+  }
   try {
     const path = "/api/hosts/" + encodeURIComponent(host.id) + "/web-stream/apps";
     const { apps } = await api(path, undefined, request.signal);
@@ -202,8 +225,10 @@ async function openWatchApps(host) {
       const link = document.createElement("a");
       link.className = "secondary";
       link.href = streamLink(host.id, streamChoice(host.id)) + "&app=" + encodeURIComponent(app.app_id);
-      link.target = "_blank";
-      link.rel = "noopener";
+      if (!sameTab) {
+        link.target = "_blank";
+        link.rel = "noopener";
+      }
       link.textContent = app.title;
       row.append(link);
       watchAppsList.append(row);
@@ -212,13 +237,21 @@ async function openWatchApps(host) {
   } catch (error) {
     if (!request.signal.aborted) {
       watchAppsMessage.textContent = error.message;
-      watchAppsRepair.hidden = error.code !== "gateway_host_unavailable";
+      const repairable = ["gateway_pairing_required", "gateway_host_unavailable", "gateway_address_changed"].includes(error.code);
+      const retryable = !error.status || error.status >= 500 || [408, 429].includes(error.status)
+        || error.code === "sunshine_offline";
+      watchAppsRepair.hidden = !repairable;
+      watchAppsRetry.hidden = repairable || !retryable;
     }
   }
 }
 
 watchAppsDialog.addEventListener("close", () => {
-  if (!watchAppsDialog.open) watchAppsRequest?.abort();
+  if (watchAppsDialog.open) return;
+  watchAppsRequest?.abort();
+  const restore = returnFromWatchApps;
+  returnFromWatchApps = undefined;
+  restore?.();
 });
 
 function openEnableWatch(host) {
@@ -242,7 +275,7 @@ enableWatchForm.addEventListener("submit", async (event) => {
   enableWatchDialog.querySelector(".dismiss").disabled = true;
   updateMessage(enableWatchForm, "正在与 Sunshine 配对…");
   try {
-    await api("/api/hosts/" + encodeURIComponent(host.id) + "/web-stream/pair", {});
+    await pairWebStream(host.id);
     enableWatchDialog.close();
     showFeedback("「" + host.name + "」已启用网页串流。");
     scheduleHosts(0, true);
@@ -283,29 +316,49 @@ async function removeHost(host, button) {
   }
 }
 
-function makeCard(host, expanded) {
-  const card = hostTemplate.content.cloneNode(true);
-  card.querySelector("h3").textContent = host.name;
-  const origin = host.sources.map((source) => sources[source]).filter(Boolean).join(" · ");
-  const details = card.querySelector(".host-details");
-  card.firstElementChild.dataset.hostId = host.id;
-  details.dataset.hostId = host.id;
-  details.open = expanded.has(host.id);
-  details.querySelector(".hostname").textContent = host.hostname;
-  details.querySelector(".host-id").textContent = host.id;
-  details.querySelector(".sources").textContent = origin || "—";
-  details.querySelector(".app-id").textContent = host.currentgame || "—";
-  details.querySelector(".last-seen").textContent = time.format(new Date(host.last_seen * 1000));
-  paintHostState(card.querySelector(".state"), host);
+function paintHostCardStatus(card, host) {
+  const [label, state] = status(host);
+  const badge = card.querySelector(".host-state");
+  const session = card.querySelector(".action-session");
+  session.hidden = !host.pairing_configured || state !== "busy";
+  badge.hidden = !session.hidden;
+  paintHostState(session.hidden ? badge : session, host);
+  if (!session.hidden) session.setAttribute("aria-label", label + "，查看「" + host.name + "」的会话");
+  const hint = card.querySelector(".pairing-hint");
+  let message = "";
+  let error = false;
+  if (!host.online) {
+    message = "主机离线。请确认 Sunshine 正在运行。";
+  } else if (!host.pairing_configured) {
+    const messages = {
+      required: "首次使用，请先创建 Sunshine 管理账号。",
+      initialized: "Sunshine 已初始化，请连接已有管理账号。",
+      checking: "正在检查 Sunshine 是否需要初始化…",
+    };
+    message = messages[host.setup_status] || "连接管理账号后即可管理 Sunshine 和 PIN 配对。";
+  } else if (host.pairing_check && !host.pairing_check.ok) {
+    message = host.pairing_check.error;
+    error = true;
+  } else if (host.stream_cleanup === "retained" || host.stream_cleanup === "failed") {
+    message = streamCleanupMessage(host) || "";
+  }
+  if (hint.textContent !== message) hint.textContent = message;
+  hint.classList.toggle("error", error);
+  hint.hidden = !message;
+}
+
+function makeCard(id) {
+  const card = hostTemplate.content.firstElementChild.cloneNode(true);
+  card.dataset.hostId = id;
+  const host = () => cardHosts.get(card);
   const address = card.querySelector(".connect-address");
-  address.textContent = host.connect_address;
   const copy = card.querySelector(".copy");
   const copyNote = card.querySelector(".copy-note");
   let copyTimer;
   copy.addEventListener("click", async () => {
     clearTimeout(copyTimer);
     try {
-      await navigator.clipboard.writeText(host.connect_address);
+      await navigator.clipboard.writeText(host().connect_address);
       copy.textContent = "已复制";
       copyNote.textContent = "";
       copyTimer = setTimeout(() => { copy.textContent = "复制"; }, 1800);
@@ -319,48 +372,52 @@ function makeCard(host, expanded) {
       copyNote.textContent = "地址已选中，请手动复制。";
     }
   });
-  if (!host.online || !host.pairing_configured) {
-    card.querySelector(".host-detail-actions").hidden = false;
-    const remove = card.querySelector(".remove-host");
-    remove.addEventListener("click", () => removeHost(host, remove));
-    const rename = card.querySelector(".rename-host");
-    rename.setAttribute("aria-label", "编辑「" + host.name + "」的名称");
-    rename.addEventListener("click", () => editHostName(host));
+  const remove = card.querySelector(".remove-host");
+  remove.addEventListener("click", () => removeHost(host(), remove));
+  card.querySelector(".rename-host").addEventListener("click", () => editHostName(host()));
+  card.querySelector(".action-resolution").addEventListener("click", () => openResolution(host()));
+  card.querySelector(".action-enable-watch").addEventListener("click", () => openEnableWatch(host()));
+  card.querySelector(".action-session").addEventListener("click", () => sunshine.openManagement(host(), { viewSession: true }));
+  card.querySelector(".action-settings").addEventListener("click", () => {
+    const current = host();
+    if (current.pairing_configured) sunshine.openManagement(current);
+    else openSettings(current);
+  });
+  card.querySelector(".action-pair").addEventListener("click", () => openPairing(host()));
+  return card;
+}
+
+function updateCard(card, host) {
+  cardHosts.set(card, host);
+  const contents = {
+    h3: host.name,
+    ".hostname": host.hostname,
+    ".host-id": host.id,
+    ".sources": host.sources.map((source) => sources[source]).filter(Boolean).join(" · ") || "—",
+    ".app-id": String(host.currentgame || "—"),
+    ".last-seen": time.format(new Date(host.last_seen * 1000)),
+    ".connect-address": host.connect_address,
+  };
+  for (const [selector, value] of Object.entries(contents)) {
+    const element = card.querySelector(selector);
+    if (element.textContent !== value) element.textContent = value;
   }
+  paintHostCardStatus(card, host);
+  card.querySelector(".host-detail-actions").hidden = host.online && host.pairing_configured;
+  card.querySelector(".rename-host").setAttribute("aria-label", "编辑「" + host.name + "」的名称");
   const button = card.querySelector(".action-pair");
-  const hint = card.querySelector(".pairing-hint");
   const settings = card.querySelector(".action-settings");
   const watch = card.querySelector(".watch-actions");
-  if (host.online && host.web_stream) {
-    paintWatch(watch, host);
-    watch.querySelector(".action-resolution").addEventListener("click", () => openResolution(host));
-    watch.hidden = false;
-  }
+  watch.hidden = !host.online || !host.web_stream;
+  if (!watch.hidden) paintWatch(watch, host);
   const enableWatch = card.querySelector(".action-enable-watch");
   enableWatch.hidden = !host.online || !host.pairing_configured || !!host.web_stream;
-  enableWatch.addEventListener("click", () => openEnableWatch(host));
-  settings.textContent = host.pairing_configured ? "管理 Sunshine"
+  const settingsLabel = host.pairing_configured ? "管理 Sunshine"
     : host.setup_status === "required" ? "初始化 Sunshine" : "连接 Sunshine";
+  if (settings.textContent !== settingsLabel) settings.textContent = settingsLabel;
   settings.disabled = !host.online;
-  settings.addEventListener("click", () => host.pairing_configured ? sunshine.openManagement(host) : openSettings(host));
   button.hidden = !host.pairing_configured;
-  if (!host.online) {
-    hint.textContent = "主机离线。请确认 Sunshine 正在运行。";
-  } else if (!host.pairing_configured) {
-    const messages = {
-      required: "首次使用，请先创建 Sunshine 管理账号。",
-      initialized: "Sunshine 已初始化，请连接已有管理账号。",
-      checking: "正在检查 Sunshine 是否需要初始化…",
-    };
-    hint.textContent = messages[host.setup_status] || "连接管理账号后即可管理 Sunshine 和 PIN 配对。";
-  } else if (host.pairing_check && !host.pairing_check.ok) {
-    hint.textContent = host.pairing_check.error;
-    hint.classList.add("error");
-  }
-  hint.hidden = !hint.textContent;
   button.disabled = !host.online || !host.pairing_configured;
-  button.addEventListener("click", () => openPairing(host));
-  return card;
 }
 
 async function loadHosts(repaint = false) {
@@ -371,6 +428,13 @@ async function loadHosts(repaint = false) {
     const connection = byId("connection");
     connection.classList.add("connected");
     connection.textContent = "Hub 在线";
+    const gateway = byId("gateway-status");
+    const gatewayMessage = {
+      starting: "网页串流正在启动…",
+      unavailable: "网页串流暂不可用，仍可发现和管理 Sunshine 主机。",
+    }[data.gateway_status] || "";
+    if (gateway.textContent !== gatewayMessage) gateway.textContent = gatewayMessage;
+    gateway.hidden = !gatewayMessage;
     scanButton.disabled = data.scanning;
     scanButton.textContent = data.scanning ? "扫描中…" : "扫描主机";
     paintDiscoveryStatus(data.mdns, data.auto_scan);
@@ -382,29 +446,36 @@ async function loadHosts(repaint = false) {
     for (const host of hosts) counts[status(host)[1]] += 1;
     for (const [state, count] of Object.entries(counts)) byId(state).textContent = count;
     byId("unknown-stat").hidden = counts.unknown === 0;
+    hostSummary.hidden = hosts.length === 0;
     const signature = JSON.stringify(hosts.length ? hosts : data.scanning);
-    if (hostsPanel.dataset.signature !== signature && (repaint || !hostsPanel.contains(document.activeElement))) {
+    if (hostsPanel.dataset.signature !== signature || repaint) {
       hostsPanel.dataset.signature = signature;
       if (hosts.length) {
-        const expanded = new Set(Array.from(hostsPanel.querySelectorAll("details[open]"), (detail) => detail.dataset.hostId));
-        const trigger = document.activeElement?.closest(".action-settings, .rename-host");
-        const focused = trigger?.closest(".card");
-        hostsPanel.replaceChildren(...hosts.map((host) => makeCard(host, expanded)));
-        if (focused) {
-          const replacement = Array.from(hostsPanel.children).find((card) => card.dataset.hostId === focused.dataset.hostId);
-          replacement?.querySelector(trigger.matches(".rename-host") ? ".rename-host" : ".action-settings").focus();
+        const cards = new Map(Array.from(hostsPanel.children, (card) => [card.dataset.hostId, card]));
+        const focused = document.activeElement;
+        for (const [index, host] of hosts.entries()) {
+          const card = cards.get(host.id) || makeCard(host.id);
+          cards.delete(host.id);
+          updateCard(card, host);
+          const current = hostsPanel.children[index];
+          if (current !== card) hostsPanel.insertBefore(card, current ?? null);
         }
+        for (const card of cards.values()) card.remove();
+        if (document.activeElement !== focused && hostsPanel.contains(focused)) focused.focus({ preventScroll: true });
       }
       else if (data.scanning) empty("正在查找 Sunshine 主机", "发现的主机会自动出现在这里。");
       else empty("尚未发现主机", "可以扫描内网，也可以手动添加 Sunshine 主机。");
-    } else if (hostsPanel.dataset.signature !== signature) {
-      const byHost = new Map(hosts.map((host) => [host.id, host]));
-      for (const card of hostsPanel.querySelectorAll(".card")) {
-        const host = byHost.get(card.dataset.hostId);
-        if (host) paintHostState(card.querySelector(".state"), host);
-      }
     }
-    if (data.scanning || hosts.some((host) => host.setup_status === "checking")) return 900;
+    const url = new URL(location.href);
+    const choiceHost = url.searchParams.get("choose-app");
+    if (choiceHost !== null) {
+      url.searchParams.delete("choose-app");
+      history.replaceState(history.state, "", url);
+      const host = hosts.find(({ id }) => id === choiceHost);
+      if (host) openWatchApps(host, { sameTab: true });
+      else showFeedback("找不到原来的主机，请从列表重新选择。");
+    }
+    if (data.scanning || data.gateway_status === "starting" || hosts.some((host) => host.setup_status === "checking")) return 900;
     if (!document.hidden && hosts.some((host) => host.restart_status === "waiting" || (host.web_stream && status(host)[1] === "busy"))) return 2000;
   } catch (error) {
     if (request !== hostRequest) return;

@@ -42,6 +42,16 @@ struct Info {
     currentgame: Option<u64>,
 }
 
+impl Info {
+    fn same_saved_details(&self, other: &Self) -> bool {
+        self.hostname == other.hostname
+            && self.ip == other.ip
+            && self.http_port == other.http_port
+            && self.web_ui_port == other.web_ui_port
+            && self.gamestream_https_port == other.gamestream_https_port
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct Manual {
     address: String,
@@ -501,10 +511,28 @@ impl Discovery {
             .and_then(|info| info.currentgame)
     }
 
-    pub async fn refresh_host(self: &Arc<Self>, host: &PublicHost) {
+    pub async fn refresh_host(self: &Arc<Self>, host: &PublicHost) -> Option<String> {
         let endpoint = SocketAddrV4::new(host.ip, host.http_port);
         self.check(endpoint, host.manual.then_some("manual"), Some(&host.id))
-            .await;
+            .await
+            .map(|host| host.state)
+    }
+
+    pub async fn wait_for_idle(self: &Arc<Self>, id: &str, wait: Duration) -> Option<String> {
+        let deadline = tokio::time::Instant::now() + wait;
+        let interval = Duration::from_secs(1);
+        loop {
+            let host = self.get(id)?;
+            let state = tokio::time::timeout_at(deadline, self.refresh_host(&host))
+                .await
+                .ok()?;
+            if state.as_deref() == Some("free")
+                || tokio::time::Instant::now() + interval >= deadline
+            {
+                return state;
+            }
+            tokio::time::sleep(interval).await;
+        }
     }
 
     async fn remember(
@@ -524,9 +552,8 @@ impl Discovery {
             if (refresh_only && existing.is_none()) || !discovery.can_probe(info.ip, manual_probe) {
                 return Ok(None);
             }
-            let mut next = hosts.clone();
             let id = info.id.clone();
-            for host in next.values_mut() {
+            for host in hosts.values_mut() {
                 if host.info.id != id
                     && (host.info.ip, host.info.http_port) == (info.ip, info.http_port)
                 {
@@ -534,6 +561,17 @@ impl Discovery {
                 }
             }
             let timestamp = now();
+            if let Some(host) = hosts.get_mut(&id).filter(|host| {
+                manual.is_none()
+                    && host.info.same_saved_details(&info)
+                    && source.is_none_or(|source| host.sources.iter().any(|old| old == source))
+            }) {
+                host.info = info;
+                host.confirmed = true;
+                host.last_seen = timestamp;
+                return Ok(Some(discovery.present(host)));
+            }
+            let mut next = hosts.clone();
             let host = next
                 .entry(id)
                 .and_modify(|host| host.info = info.clone())
@@ -677,14 +715,16 @@ impl Discovery {
         endpoint: SocketAddrV4,
         source: Option<&'static str>,
         expected: Option<&str>,
-    ) {
-        if let Some(info) = self
+    ) -> Option<PublicHost> {
+        let info = self
             .probe(endpoint, source == Some("manual"))
             .await
-            .filter(|info| expected.is_none_or(|id| id == info.id))
-        {
-            if let Err(error) = self.remember(info, source, None, expected.is_some()).await {
+            .filter(|info| expected.is_none_or(|id| id == info.id))?;
+        match self.remember(info, source, None, expected.is_some()).await {
+            Ok(host) => host,
+            Err(error) => {
                 eprintln!("{error:#}");
+                None
             }
         }
     }
@@ -725,7 +765,11 @@ impl Discovery {
             let addresses: BTreeSet<_> = networks.iter().flat_map(|net| net.hosts()).collect();
             stream::iter(addresses)
                 .for_each_concurrent(PROBES, |ip| {
-                    discovery.check(SocketAddrV4::new(ip, DEFAULT_PORT), Some("scan"), None)
+                    let probe =
+                        discovery.check(SocketAddrV4::new(ip, DEFAULT_PORT), Some("scan"), None);
+                    async move {
+                        probe.await;
+                    }
                 })
                 .await;
             discovery.last_scan.store(now(), Relaxed);
@@ -898,6 +942,47 @@ impl Discovery {
 #[cfg(test)]
 mod tests {
     use super::{BTreeMap, NetworkSettings, ScanInterface, network, parse_serverinfo};
+
+    #[tokio::test]
+    async fn refreshing_runtime_state_updates_memory_and_only_address_changes_write_the_file() {
+        use super::{Arc, Config, Discovery};
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("hosts.json");
+        let discovery = Arc::new(
+            Discovery::load(
+                &Config {
+                    networks: vec!["127.0.0.0/24".into()],
+                    ..Config::default()
+                },
+                file.clone(),
+            )
+            .unwrap(),
+        );
+        let xml = br#"<root status_code="200"><uniqueid>fixture-id</uniqueid><hostname>PC</hostname><appversion>7.1.431.-1</appversion></root>"#;
+        let mut info = parse_serverinfo(xml, "127.0.0.1:47989".parse().unwrap()).unwrap();
+        discovery
+            .remember(info.clone(), Some("scan"), None, false)
+            .await
+            .unwrap();
+        let saved = std::fs::read(&file).unwrap();
+        info.state = "busy".into();
+        info.currentgame = Some(7);
+        let updated = discovery
+            .remember(info.clone(), None, None, true)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(updated.currentgame, Some(7));
+        assert_eq!(std::fs::read(&file).unwrap(), saved);
+        info.ip = "127.0.0.2".parse().unwrap();
+        discovery
+            .remember(info, Some("scan"), None, false)
+            .await
+            .unwrap();
+        let actual: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(actual["fixture-id"]["ip"], "127.0.0.2");
+    }
 
     #[test]
     fn automatic_ranges_follow_the_selected_interface() {
