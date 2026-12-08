@@ -172,7 +172,7 @@ pub async fn paired_clients(pairing: &Pairing, host: &PublicHost) -> ApiResult<V
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum StreamLogEvent {
+pub(super) enum StreamLogEvent {
     ServerStarted,
     AppStarted,
     SessionStarted(Option<u32>),
@@ -180,7 +180,7 @@ enum StreamLogEvent {
     Disconnected,
 }
 
-fn stream_log_event(line: &str) -> Option<StreamLogEvent> {
+pub(super) fn stream_log_event(line: &str) -> Option<StreamLogEvent> {
     use StreamLogEvent::*;
     let (timestamp, message) = line.strip_prefix('[')?.split_once("]: Info: ")?;
     if timestamp.len() != 23 {

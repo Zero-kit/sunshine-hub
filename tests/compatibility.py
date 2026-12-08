@@ -903,13 +903,25 @@ def verify_page_close(port, auth, sunshine, discovery, gateway):
     wait_for(lambda: host_record()["state"] == "free" and "stream_cleanup" not in host_record())
 
     discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    sunshine.stream_log = b"[2026-01-01 11:59:00.000]: Info: Sunshine version: fixture\n"
     socket_page, rtc_page = open_page(launch(app=456)), open_page(launch(app=456))
+    capture_path = f"/watch/capture?hubPage={socket_page}"
+    assert request(port, capture_path, headers=http_origin)[0] == 401
+    assert request(port, capture_path, headers=session) == (200, None)
+    assert request(port, "/watch/hub-player-frame.js", headers=session)[0] == 200
     gateway.hold_socket = True
     try:
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
             conn.request("GET", f"{socket_path}?hubPage={socket_page}", headers={**session, **upgrade})
             with conn.getresponse() as response:
                 assert response.status == 101
+                sunshine.stream_log += (
+                    b"[2026-01-01 11:59:01.000]: Info: New streaming session started [active sessions: 1]\n"
+                    b"[2026-01-01 11:59:02.000]: Info: Desktop resolution [2560x1600]\n"
+                )
+                assert request(port, capture_path, headers=session) == (
+                    200, {"width": 2560, "height": 1600, "observed_at": "2026-01-01 11:59:02"}
+                )
                 rtc_path = f"/watch/api/host/stream/webrtc?hubPage={rtc_page}"
                 assert request(port, rtc_path, body={"sdp": "fixture"}, headers=session)[0] == 201
                 leave(socket_page)

@@ -353,6 +353,15 @@ impl StreamPages {
             .map(|page| page.target.host.clone())
     }
 
+    pub async fn capture_checkpoint(&self, id: &str) -> Option<(String, String)> {
+        let state = self.state.lock().await;
+        let page = state.pages.get(id)?;
+        if page.leaving || !page.managed || !page.has_transport() {
+            return None;
+        }
+        Some((page.target.host.clone(), page.log_checkpoint.clone()?))
+    }
+
     // Call under the corresponding host lock, as for registering a page or claiming cleanup.
     pub async fn attach_transport(&self, id: &str) -> Option<Arc<()>> {
         self.state

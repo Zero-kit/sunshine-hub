@@ -2,6 +2,7 @@ import { mountDropdowns } from "/dropdown.js";
 import { escapeInput, shortcutInput, shortcutRoute } from "./hub-shortcuts.js";
 import { automaticCursorState, desktopPointer, gameMouse } from "./hub-game-mouse.js";
 import { networkSampler } from "./hub-network.js";
+import { coverSize, fittedVideoRect, videoAspect } from "./hub-player-frame.js";
 
 const element = (id) => document.getElementById(id);
 const controls = element("hub-player-controls");
@@ -51,7 +52,11 @@ const debugLines = [];
 let connectionDeadline;
 let startupPolling;
 let networkTimer;
+let streamCapture;
+let getGatewayVideoRect;
+let captureFitAspect;
 let game;
+let videoDecodeUnavailable = false;
 let mouseStatusTimer;
 let gameMousePreferred = false;
 let captureClick = false;
@@ -141,8 +146,12 @@ function interactive(target) {
 function overVideo(event) {
   if (!event || interactive(event.target)) return false;
   const rect = window.app?.getStreamRect();
-  return rect?.width > 0 && event.clientX >= rect.left && event.clientX < rect.right &&
-    event.clientY >= rect.top && event.clientY < rect.bottom;
+  if (!(rect?.width > 0 && rect.height > 0)) return false;
+  const viewport = streamRoot.getBoundingClientRect();
+  return event.clientX >= Math.max(viewport.left, rect.left) &&
+    event.clientX < Math.min(viewport.right, rect.right) &&
+    event.clientY >= Math.max(viewport.top, rect.top) &&
+    event.clientY < Math.min(viewport.bottom, rect.bottom);
 }
 
 function outsideStream(event) {
@@ -626,22 +635,53 @@ retryH264.addEventListener("click", () => {
   const url = new URL(location.href);
   url.searchParams.set("videoCodec", "h264");
   url.searchParams.set("hdr", "false");
-  if (selectedCodec === "av1") url.searchParams.set("dataTransport", "auto");
+  url.searchParams.set("dataTransport", "auto");
   location.replace(url.href);
 });
 controls.addEventListener("focusin", releaseInput);
 
-// Keep the upstream player for media, input and advanced controls. Show its
-// diagnostics only on request, while reflecting its connection events here.
+function syncCaptureFit() {
+  if (!streamCapture || !getGatewayVideoRect) return;
+  const media = streamRoot.querySelector(".video-stream");
+  if (!media) return;
+  const aspect = videoAspect(media, getGatewayVideoRect);
+  if (aspect === captureFitAspect) return;
+  captureFitAspect = aspect;
+  const [width, height] = coverSize(aspect, streamCapture);
+  streamRoot.style.setProperty("--player-cover-width", `${width}%`);
+  streamRoot.style.setProperty("--player-cover-height", `${height}%`);
+}
+
+async function loadCaptureSize(retry = true) {
+  if (!trackedPage) return;
+  try {
+    const response = await fetch("/watch/capture?hubPage=" + streamPage, { cache: "no-store" });
+    if (!response.ok) return;
+    const capture = await response.json();
+    if (!streamReady) return;
+    if (capture?.width > 0 && capture.height > 0) {
+      streamCapture = capture;
+      syncCaptureFit();
+    } else if (retry) {
+      // A gateway can finish setting up the player before Sunshine logs its capture size.
+      setTimeout(() => { if (streamReady) loadCaptureSize(false); }, 900);
+    }
+  } catch {}
+}
+
+// Reflect the gateway's connection events in the Hub controls.
 function paint(state, message, help) {
   streamReady = state === "ready";
   if (streamReady && !viewedStream) {
     viewedStream = true;
     reportStreamPage("touch");
+    loadCaptureSize();
   }
   document.body.dataset.playerState = state;
   element("player-wait").hidden = streamReady;
-  element("player-status").textContent = { ready: "已连接", loading: "正在连接", error: "连接中断" }[state];
+  const status = element("player-status");
+  status.textContent = { ready: "已连接", loading: "正在连接", error: "连接中断" }[state];
+  status.removeAttribute("title");
   lock.disabled = !streamReady;
   fullscreen.disabled = !streamReady;
   syncNetworkPanel();
@@ -668,7 +708,12 @@ function paint(state, message, help) {
 }
 function failure() {
   clearTimeout(connectionDeadline);
-  paint("error", "暂时无法连接", "确认主机在线后重试。");
+  if (videoDecodeUnavailable) {
+    retryH264.hidden = false;
+    paint("error", "浏览器无法解码当前串流", "可以用 H.264 和自动连接方式重试。");
+  } else {
+    paint("error", "暂时无法连接", "确认主机在线后重试。");
+  }
 }
 function activeVideo() {
   const frame = window.app?.getStreamRect();
@@ -695,6 +740,13 @@ function followInfo(event) {
   if (data.type === "connectionComplete") {
     clearTimeout(connectionDeadline);
     paint("ready");
+    if (data.videoFallback === "h264") {
+      const status = element("player-status");
+      status.textContent = "已连接 · H.264";
+      status.title = "浏览器无法通过 WebSocket 解码所选格式，本次使用 H.264。";
+    }
+  } else if (data.type === "videoDecodeUnavailable") {
+    videoDecodeUnavailable = true;
   } else if (data.type === "streamEnded") {
     appendDebug(data.message);
     failure();
@@ -707,20 +759,17 @@ function bindPlayer() {
   const app = window.app;
   if (app && app !== previousApp) {
     previousApp = app;
-    const getContainedRect = app.getStreamRect.bind(app);
-    // The gateway maps input through this rectangle. For cover, include the
-    // cropped parts so the visible edges map to the correct remote positions.
+    const getContainedRect = getGatewayVideoRect = app.getStreamRect.bind(app);
+    // Input uses the entire encoded frame, including regions clipped by the viewport.
     app.getStreamRect = () => {
-      const contained = getContainedRect();
-      if (document.body.dataset.videoFit !== "cover" || contained.width <= 0 || contained.height <= 0) return contained;
-      const viewport = streamRoot.querySelector(".video-stream")?.getBoundingClientRect();
-      if (!viewport || viewport.width <= 0 || viewport.height <= 0) return contained;
-      const scale = Math.max(viewport.width / contained.width, viewport.height / contained.height);
-      const width = contained.width * scale;
-      const height = contained.height * scale;
-      return new DOMRect(viewport.x + (viewport.width - width) / 2,
-        viewport.y + (viewport.height - height) / 2, width, height);
+      const media = streamRoot.querySelector(".video-stream");
+      if (!media) return getContainedRect();
+      const aspect = videoAspect(media, getContainedRect);
+      return aspect > 0
+        ? fittedVideoRect(media.getBoundingClientRect(), aspect, document.body.dataset.videoFit === "cover")
+        : getContainedRect();
     };
+    syncCaptureFit();
     // Register after the gateway's own lock listener so its desktop-mode reset
     // runs before we restore the selected Hub mode.
     game ??= gameMouse({
@@ -740,6 +789,17 @@ function bindPlayer() {
   }
   followNativeModal();
 }
+streamRoot.addEventListener("loadedmetadata", syncCaptureFit, true);
+streamRoot.addEventListener("resize", syncCaptureFit, true);
+new MutationObserver((records) => {
+  if (!streamCapture) return;
+  if (records.some((record) => record.type === "childList" ||
+      record.target.getAttribute(record.attributeName) !== record.oldValue)) {
+    syncCaptureFit();
+  }
+}).observe(streamRoot, {
+  childList: true, subtree: true, attributeOldValue: true, attributeFilter: ["width", "height"],
+});
 new MutationObserver(bindPlayer).observe(upstreamModal, { childList: true, subtree: true, characterData: true });
 new MutationObserver(bindPlayer).observe(overlay, { attributes: true, attributeFilter: ["class"] });
 startupPolling = setInterval(bindPlayer, 150);

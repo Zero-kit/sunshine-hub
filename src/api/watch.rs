@@ -104,6 +104,9 @@ pub(super) async fn route(
             "/watch/hub-player.js" => {
                 return Ok(asset(JS, include_str!("../../static/player.js")));
             }
+            "/watch/hub-player-frame.js" => {
+                return Ok(asset(JS, include_str!("../../static/player-frame.js")));
+            }
             "/watch/hub-player-transport.js" => {
                 return Ok(asset(JS, include_str!("../../static/player-transport.js")));
             }
@@ -143,6 +146,16 @@ pub(super) async fn route(
                     .ok_or_else(missing)?;
                 let host = discovery.get(&id).ok_or_else(missing)?;
                 return Ok(ok(app.automatic_mouse.poll(&app.pairing, &host).await));
+            }
+            "/watch/capture" => {
+                let page = web_stream::query_value(request.uri().query(), "hubPage")
+                    .ok_or_else(missing)?;
+                let Some((id, checkpoint)) = app.stream_pages.capture_checkpoint(page).await else {
+                    return Ok(ok(json!(null)));
+                };
+                let host = discovery.get(&id).ok_or_else(missing)?;
+                let capture = web_stream::capture_size(&app.pairing, &host, &checkpoint).await;
+                return Ok(ok(json!(capture)));
             }
             _ => {}
         }

@@ -2,6 +2,7 @@ use crate::{
     access::SessionLease,
     api::{ApiError, ApiResult, same_hub_origin},
     discovery::{PublicHost, valid_id},
+    management::{StreamLogEvent, stream_log_event},
     pairing::Pairing,
     stream_pages::StreamPages,
     wire,
@@ -60,29 +61,67 @@ pub struct DisplaySample {
 }
 
 fn last_display_sample(log: &str) -> Option<DisplaySample> {
-    log.lines().rev().find_map(|line| {
-        let (prefix, rest) = line.split_once("Desktop resolution [")?;
-        let (size, _) = rest.split_once(']')?;
-        let Resolution(width, height) = Resolution::parse(size)?;
-        // Sunshine timestamps are in the host's local time.
-        let observed_at = prefix
-            .strip_prefix('[')
-            .and_then(|date| date.get(..19))
-            .filter(|date| {
-                date.bytes().enumerate().all(|(index, byte)| match index {
-                    4 | 7 => byte == b'-',
-                    10 => byte == b' ',
-                    13 | 16 => byte == b':',
-                    _ => byte.is_ascii_digit(),
-                })
+    log.lines().rev().find_map(parse_display_sample)
+}
+
+fn parse_display_sample(line: &str) -> Option<DisplaySample> {
+    let (date, rest) = line
+        .strip_prefix('[')?
+        .split_once("]: Info: Desktop resolution [")?;
+    let (size, _) = rest.split_once(']')?;
+    let Resolution(width, height) = Resolution::parse(size)?;
+    // Sunshine timestamps are in the host's local time.
+    let observed_at = date
+        .get(..19)
+        .filter(|date| {
+            date.bytes().enumerate().all(|(index, byte)| match index {
+                4 | 7 => byte == b'-',
+                10 => byte == b' ',
+                13 | 16 => byte == b':',
+                _ => byte.is_ascii_digit(),
             })
-            .map(str::to_owned);
-        Some(DisplaySample {
-            width,
-            height,
-            observed_at,
         })
+        .map(str::to_owned);
+    Some(DisplaySample {
+        width,
+        height,
+        observed_at,
     })
+}
+
+fn display_sample_since(log: &str, checkpoint: &str) -> Option<DisplaySample> {
+    use StreamLogEvent::*;
+    let mut sole_session = false;
+    let mut display = None;
+    for line in log.lines().skip_while(|line| *line != checkpoint).skip(1) {
+        match stream_log_event(line) {
+            Some(SessionStarted(count)) => {
+                sole_session = count == Some(1);
+                display = None;
+            }
+            Some(ServerStarted | Disconnected) => {
+                sole_session = false;
+                display = None;
+            }
+            _ if sole_session => {
+                if let Some(sample) = parse_display_sample(line) {
+                    display = Some(sample);
+                }
+            }
+            _ => {}
+        }
+    }
+    display
+}
+
+pub async fn capture_size(
+    pairing: &Pairing,
+    host: &PublicHost,
+    checkpoint: &str,
+) -> Option<DisplaySample> {
+    let log = pairing.management_log(host).await.ok()?;
+    let log = std::str::from_utf8(&log).ok()?;
+    display_sample_since(log, checkpoint)
 }
 
 pub async fn display_sample(pairing: &Pairing, host: &PublicHost) -> ApiResult<DisplaySample> {
@@ -656,7 +695,10 @@ fn is_desktop(app: &Value) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{LaunchOptions, StreamResolution, allowed, browser_origin_ok, last_display_sample};
+    use super::{
+        LaunchOptions, StreamResolution, allowed, browser_origin_ok, display_sample_since,
+        last_display_sample,
+    };
     use hyper::{HeaderMap, Method};
 
     #[test]
@@ -768,5 +810,23 @@ mod tests {
             "videoSize=custom&videoSizeCustom.width=2560&videoSizeCustom.height=1600"
         );
         assert!(last_display_sample("Video Encoder resolution [2560x1600]").is_none());
+    }
+
+    #[test]
+    fn uses_capture_from_the_current_solo_stream() {
+        let checkpoint = "[2026-12-08 18:37:56.123]: Info: CLIENT DISCONNECTED";
+        let log = format!(
+            "[2026-12-08 18:37:54.693]: Info: Desktop resolution [1920x1080]\n{checkpoint}\n\
+             [2026-12-08 18:37:57.000]: Info: New streaming session started [active sessions: 1]\n\
+             [2026-12-08 18:37:58.000]: Info: Desktop resolution [2560x1600]\n"
+        );
+        let capture = display_sample_since(&log, checkpoint).unwrap();
+        assert_eq!((capture.width, capture.height), (2560, 1600));
+        assert!(display_sample_since(&log, "missing checkpoint").is_none());
+        assert!(
+            display_sample_since(&log.replace("sessions: 1", "sessions: 2"), checkpoint).is_none()
+        );
+        let stopped = format!("{log}[2026-12-08 18:38:00.000]: Info: CLIENT DISCONNECTED\n");
+        assert!(display_sample_since(&stopped, checkpoint).is_none());
     }
 }

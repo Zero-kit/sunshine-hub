@@ -113,7 +113,7 @@ function paintCodecSettings() {
   hdr.disabled = av1 || codec.value === "h264";
   const hint = byId("stream-codec-hint");
   hint.textContent = av1 ? "AV1 使用 WebRTC 和 SDR，需要浏览器与 Sunshine 都支持。"
-    : codec.value === "h265" ? "H.265 需要浏览器与 Sunshine 都支持。通过 HTTP 串流时优先使用 WebRTC。" : "";
+    : codec.value === "h265" ? "H.265 需要浏览器与 Sunshine 都支持。WebSocket 无法解码时，本次自动改用 H.264。" : "";
   hint.hidden = !hint.textContent;
 }
 

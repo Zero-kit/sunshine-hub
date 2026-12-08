@@ -10,6 +10,7 @@ import { gatherPipeInfo, Pipe, Pipeline, pipelineToString, pipeName } from "./pi
 import { StreamStats } from "./stats"
 import { Transport, TransportAudioType, TransportConnectData, TransportOptions, TransportShutdown, TransportVideoType } from "./transport/index"
 import { WebSocketTransport } from "./transport/web_socket"
+import { chooseWebSocketOptions } from "./transport/web_socket_options"
 import { WebRTCTransport } from "./transport/webrtc"
 import { allVideoCodecs, andVideoCodecs, emptyVideoCodecs, hasAnyCodec } from "./video"
 import { VideoRenderer, VideoRendererSetup } from "./video/index"
@@ -30,7 +31,8 @@ export type StreamCapabilities = {
 
 export type InfoEvent = CustomEvent<
     { type: "app", appName: string } |
-    { type: "connectionComplete", capabilities: StreamCapabilities } |
+    { type: "connectionComplete", capabilities: StreamCapabilities, videoFallback?: "h264" } |
+    { type: "videoDecodeUnavailable" } |
     { type: "videoReady" } |
     { type: "streamEnded", graceful: boolean, message: string | null } |
     { type: "addDebugLine", line: string, additional?: LogMessageInfo }
@@ -61,22 +63,22 @@ export function getStreamerSize(settings: Settings, viewerScreenSize: [number, n
     return [width, height]
 }
 
-function getVideoCodecHint(settings: Settings): VideoFormats {
+function getVideoCodecHint(codec: Settings["videoCodec"]): VideoFormats {
     let videoCodecHint = emptyVideoCodecs()
-    if (settings.videoCodec == "h264") {
+    if (codec == "h264") {
         videoCodecHint.h264 = true
         videoCodecHint.h264High8444 = true
-    } else if (settings.videoCodec == "h265") {
+    } else if (codec == "h265") {
         videoCodecHint.h265 = true
         videoCodecHint.h265Main10 = true
         videoCodecHint.h265Rext8444 = true
         videoCodecHint.h265Rext10444 = true
-    } else if (settings.videoCodec == "av1") {
+    } else if (codec == "av1") {
         videoCodecHint.av1Main8 = true
         videoCodecHint.av1Main10 = true
         videoCodecHint.av1High8444 = true
         videoCodecHint.av1High10444 = true
-    } else if (settings.videoCodec == "auto") {
+    } else if (codec == "auto") {
         videoCodecHint = allVideoCodecs()
     }
 
@@ -196,16 +198,15 @@ export class Stream implements Component {
         this.stats.setTransport(this.transport)
     }
 
-    private async createTransportOptions(): Promise<TransportOptions | null> {
-        const codecHint = getVideoCodecHint(this.settings)
-
-        const dataCodecs = await this.queryDataVideoCodecs()
+    private async createTransportOptions(codec = this.settings.videoCodec, hdr = this.settings.hdr): Promise<TransportOptions | null> {
+        const codecHint = getVideoCodecHint(codec)
 
         if (!hasAnyCodec(codecHint)) {
             this.debugLog("Couldn't find any supported video format. Change the codec option to H264 in the settings if you're unsure which codecs are supported.", { type: "fatalDescription" })
             return null
         }
 
+        const dataCodecs = await this.queryDataVideoCodecs(codecHint)
         return {
             hostId: this.hostId,
             appId: this.appId,
@@ -213,7 +214,7 @@ export class Stream implements Component {
             height: this.streamerSize[1],
             fps: this.settings.fps,
             bitrate: this.settings.bitrate,
-            hdr: this.settings.hdr,
+            hdr,
             localAudioPlayMode: this.settings.playAudioLocal,
             microphone: this.settings.microphone,
             supportedCodecs: andVideoCodecs(dataCodecs, codecHint),
@@ -307,18 +308,20 @@ export class Stream implements Component {
 
         this.debugLog("Trying Web Socket transport")
 
-        const options = await this.createTransportOptions()
-        if (!options) {
-            return null
-        }
-        options.supportedCodecs.av1Main8 = false
-        options.supportedCodecs.av1Main10 = false
-        options.supportedCodecs.av1High8444 = false
-        options.supportedCodecs.av1High10444 = false
-        if (!hasAnyCodec(options.supportedCodecs)) {
+        const selection = await chooseWebSocketOptions(
+            this.settings.videoCodec,
+            this.settings.hdr,
+            this.permissions.allow_codec_h264,
+            (codec, hdr) => this.createTransportOptions(codec, hdr),
+        )
+        if (!selection) {
+            const event: InfoEvent = new CustomEvent("stream-info", { detail: { type: "videoDecodeUnavailable" } })
+            this.eventTarget.dispatchEvent(event)
             this.debugLog("No browser decoder for the selected WebSocket video codec", { type: "ifErrorDescription" })
             return "failednoconnect"
         }
+        const { options, fallback } = selection
+        if (fallback) this.debugLog("Using H.264 SDR because this browser has no WebSocket decoder for the selected codec")
 
         const transport = new WebSocketTransport(this.api, this.logger)
 
@@ -350,12 +353,12 @@ export class Stream implements Component {
         }
 
         // -- Connection successful
-        this.onConnect(connectData)
+        this.onConnect(connectData, fallback ? "h264" : undefined)
 
         return await onClose
     }
 
-    private async onConnect(connectData: TransportConnectData) {
+    private async onConnect(connectData: TransportConnectData, videoFallback?: "h264") {
         this.logger.debug("connected successfully, creating video and audio pipelines")
 
         // Dispatch app event
@@ -380,7 +383,7 @@ export class Stream implements Component {
 
         event = new CustomEvent("stream-info", {
             detail: {
-                type: "connectionComplete", capabilities: {
+                type: "connectionComplete", videoFallback, capabilities: {
                     // TODO
                     touch: true
                 }
@@ -427,9 +430,7 @@ export class Stream implements Component {
         this.stats.setAudioPipeline(audioPipelineName, this.audioPlayer)
     }
 
-    private async queryDataVideoCodecs(): Promise<VideoFormats> {
-        const codecHint = getVideoCodecHint(this.settings)
-
+    private queryDataVideoCodecs(codecHint: VideoFormats): Promise<VideoFormats> {
         const videoSettings: VideoPipelineOptions = {
             supportedVideoCodecs: codecHint,
             canvasRenderer: this.settings.canvasRenderer,
@@ -437,26 +438,7 @@ export class Stream implements Component {
             canvasVsync: this.settings.canvasVsync
         }
 
-        const codecs = await querySupportedDataVideoCodecs(videoSettings, this.logger)
-        if (!codecs) {
-            this.logger.debug("failed to query video pipelines for information! Disabling high codecs. This could lead to no video being visible!")
-            const baseCodecs = {
-                h264: true,
-                h264High8444: true,
-                h265: true,
-                h265Main10: true,
-                h265Rext8444: true,
-                h265Rext10444: true,
-                av1Main8: true,
-                av1Main10: true,
-                av1High8444: true,
-                av1High10444: true
-            }
-
-            videoSettings.supportedVideoCodecs = andVideoCodecs(codecHint, baseCodecs)
-        }
-
-        return codecs
+        return querySupportedDataVideoCodecs(videoSettings, this.logger)
     }
     private async createVideoRenderer(videoType: TransportVideoType, videoSetup: VideoRendererSetup): Promise<boolean> {
         if (this.videoRenderer) {
