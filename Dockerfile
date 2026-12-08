@@ -42,12 +42,35 @@ RUN set -eu; \
     install -Dm644 LICENSE /gateway/LICENSE; \
     install -Dm644 ../moonlight-common-rust/LICENSE /gateway/LICENSE.moonlight-common-rust
 
-FROM rust:1.85-bookworm AS build
+FROM --platform=$BUILDPLATFORM rust:1.85-bookworm AS build
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
 COPY src/ ./src/
 COPY static/ ./static/
-RUN cargo build --locked --release
+ARG BUILDARCH
+ARG TARGETARCH
+RUN set -eu; \
+    if [ "$BUILDARCH" = "$TARGETARCH" ]; then \
+        cargo build --locked --release; \
+        binary=target/release/moonlight-hub; \
+    else \
+        case "$TARGETARCH" in \
+            amd64) arch=x86_64 ;; \
+            arm64) arch=aarch64 ;; \
+            *) echo "Unsupported Sunshine Hub target: $TARGETARCH" >&2; exit 1 ;; \
+        esac; \
+        target="$arch-unknown-linux-gnu"; \
+        apt-get update; \
+        apt-get install -y --no-install-recommends "gcc-$arch-linux-gnu" "libc6-dev-$TARGETARCH-cross"; \
+        rm -rf /var/lib/apt/lists/*; \
+        rustup target add "$target"; \
+        CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
+        CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+        cargo build --locked --release --target "$target"; \
+        binary="target/$target/release/moonlight-hub"; \
+    fi; \
+    install -Dm755 "$binary" /hub/moonlight-hub
+RUN install -dm700 /hub/rootfs/data && touch /hub/rootfs/data/.volume
 
 FROM debian:bookworm-slim
 
@@ -58,10 +81,8 @@ ENV HUB_CONFIG=/data/hub.json \
 LABEL com.sunshine-hub.moonlight-web-stream.source="https://github.com/MrCreativ3001/moonlight-web-stream/tree/v3.0.2"
 
 WORKDIR /app
-RUN mkdir -m 700 /data \
-    && touch /data/.volume \
-    && chown -R 10001:10001 /data
-COPY --from=build /app/target/release/moonlight-hub /usr/local/bin/moonlight-hub
+COPY --from=build --chown=10001:10001 /hub/rootfs/ /
+COPY --from=build /hub/moonlight-hub /usr/local/bin/moonlight-hub
 COPY --from=web-gateway /gateway/ /opt/moonlight-web-stream/
 
 USER 10001:10001

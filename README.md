@@ -98,6 +98,19 @@ docker build -t sunshine-hub:local .
 
 `latest` 和 `main` 指向同一次构建，`sha-<提交 SHA>` 可锁定具体构建。推送 `v1.0.0` 这类版本标签会发布同名镜像标签。镜像记录了对应的源码提交与网关上游版本。 [Docker 工作流](.github/workflows/docker.yml)
 
+## 下载 Linux 原生包
+
+推送版本标签后，工作流会将对应的 Linux `amd64` 和 `arm64` 原生包上传到 Releases 的 Assets。压缩包包含 Hub、串流网关、播放器资源、示例配置和网关许可证，适用于 Debian 12 或兼容的 Linux 系统。 [Releases](https://github.com/Zero-kit/sunshine-hub/releases)
+
+以 `v1.0.0` 的 `amd64` 包为例，解压后在包目录运行以下命令，再打开 `http://127.0.0.1:8080/` 完成首次设置。
+
+```sh
+tar -xzf sunshine-hub-v1.0.0-linux-amd64.tar.gz
+cd sunshine-hub-v1.0.0-linux-amd64
+cp -n hub.example.json hub.json
+HUB_WEB_STREAM_BIN="$PWD/web-stream/web-server" ./moonlight-hub --config hub.json
+```
+
 ## 从源码启动
 
 需要 Rust 1.85 或更新版本。
