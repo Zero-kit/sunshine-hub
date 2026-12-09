@@ -69,6 +69,8 @@ struct Page {
     transport: Arc<()>,
     #[serde(skip)]
     rtc: Option<(u32, Instant)>,
+    #[serde(skip)]
+    mouse_recovery_checked: bool,
 }
 
 fn page_deadline() -> Instant {
@@ -322,6 +324,7 @@ impl StreamPages {
                 leaving: false,
                 transport: Arc::new(()),
                 rtc: None,
+                mouse_recovery_checked: false,
             },
         );
         self.save(&state);
@@ -360,6 +363,28 @@ impl StreamPages {
             return None;
         }
         Some((page.target.host.clone(), page.log_checkpoint.clone()?))
+    }
+
+    // The caller holds the host lock through probe recovery and transport attachment.
+    pub async fn take_mouse_recovery_target(&self, id: &str) -> Option<Target> {
+        let mut state = self.state.lock().await;
+        let page = state.pages.get_mut(id)?;
+        if !page.managed
+            || page.connected
+            || page.leaving
+            || page.has_transport()
+            || page.mouse_recovery_checked
+        {
+            return None;
+        }
+        page.mouse_recovery_checked = true;
+        let target = page.target.clone();
+        let another_stream = state.pages.iter().any(|(key, page)| {
+            key != id
+                && page.target.host == target.host
+                && (page.has_transport() || (page.connected && !page.leaving))
+        });
+        (!another_stream).then_some(target)
     }
 
     // Call under the corresponding host lock, as for registering a page or claiming cleanup.

@@ -17,6 +17,7 @@ export function bindSunshineManagement({
   const endSessionStatus = byId("manage-end-session-status");
   const autoMouseSettings = byId("manage-auto-mouse");
   const autoMouseToggle = byId("manage-auto-mouse-toggle");
+  const autoMouseRetry = byId("manage-auto-mouse-retry");
   const manageReload = byId("manage-reload");
   const forceRestart = byId("manage-force-restart");
   const appMenu = byId("manage-app-menu");
@@ -221,10 +222,13 @@ export function bindSunshineManagement({
       if (!autoMouseSettings.hidden) {
         session.autoMouseEnabled = undefined;
         autoMouseToggle.disabled = true;
+        autoMouseRetry.hidden = true;
         byId("manage-auto-mouse-status").textContent = "正在读取自动鼠标…";
         const status = await api(session.autoMousePath);
         if (managing === session) {
           session.autoMouseEnabled = status.enabled;
+          session.autoMouseWindowless = status.windowless;
+          session.autoMouseFailed = status.setup_failed;
           paintAutoMouseSettings(session);
         }
       }
@@ -236,24 +240,36 @@ export function bindSunshineManagement({
     const locked = !host.online || host.state === "busy";
     autoMouseToggle.setAttribute("aria-checked", String(enabled));
     autoMouseToggle.disabled = locked;
-    const text = host.state === "busy" ? "会话结束后可更改。"
-      : enabled ? "进入游戏和返回桌面时自动切换鼠标。"
+    autoMouseRetry.hidden = !enabled || !session.autoMouseFailed;
+    autoMouseRetry.disabled = locked;
+    const text = enabled && session.autoMouseFailed
+      ? (host.state === "busy" ? "探针准备失败。可手动切换鼠标，会话结束后可重试。"
+        : "探针准备失败。串流可正常使用，重试后会在下次串流时重新准备。")
+      : host.state === "busy" ? "会话结束后可更改。"
+      : enabled ? (session.autoMouseWindowless ? "进入游戏和返回桌面时自动切换鼠标。"
+        : "首次串流会准备无窗口探针，可能短暂闪一下。")
       : "自动切换游戏鼠标和桌面鼠标。";
     const help = byId("manage-auto-mouse-status");
     if (help.textContent !== text) help.textContent = text;
   }
 
-  autoMouseToggle.addEventListener("click", () => {
+  function configureAutoMouse(retry = false) {
     const session = managing;
     if (!session) return;
     return manageOperation(session, "正在配置自动鼠标…", async () => {
-      const status = await api(session.autoMousePath, { enabled: !session.autoMouseEnabled });
+      const status = await api(session.autoMousePath, { enabled: retry || !session.autoMouseEnabled, retry });
       if (managing !== session) return;
       session.autoMouseEnabled = status.enabled;
+      session.autoMouseWindowless = status.windowless;
+      session.autoMouseFailed = status.setup_failed;
       paintAutoMouseSettings(session);
-      manageMessage(status.enabled ? "自动鼠标已启用。" : "自动鼠标已关闭。", "success");
+      if (status.setup_failed) manageMessage("探针准备失败，仍可正常串流。", "error");
+      else manageMessage(retry ? "下次串流时将重新准备探针。"
+        : status.enabled ? "自动鼠标已启用。" : "自动鼠标已关闭。", "success");
     });
-  });
+  }
+  autoMouseToggle.addEventListener("click", () => configureAutoMouse());
+  autoMouseRetry.addEventListener("click", () => configureAutoMouse(true));
 
   byId("manage-apps-tab").addEventListener("click", () => selectManagePanel("apps"));
   byId("manage-streaming-tab").addEventListener("click", () => selectManagePanel("streaming"));

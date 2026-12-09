@@ -5,7 +5,7 @@ use crate::{
     pairing::Pairing,
     web_stream,
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use hyper::Method;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use ring::hmac;
@@ -18,17 +18,45 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const REPORT_MAX_AGE_MS: u128 = 4500;
+mod commands;
 
+use commands::{acknowledge_cleanup, plain_desktop, sync_commands};
+
+const REPORT_MAX_AGE_MS: u128 = 4500;
+const PROBE_START_GRACE: Duration = Duration::from_secs(5);
+const STATE_PARENT: &str = "C:\\Users\\Public\\Documents";
+const LEGACY_PROBE_VERSION: &str = "hub-cursor-v1";
+const NATIVE_PROBE_VERSION: &str = "hub-cursor-v2";
+const NATIVE_EXECUTABLE: &str = "cursor-v2.exe";
 #[derive(Clone, Deserialize, Serialize)]
 struct Settings {
     key: [u8; 32],
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     start: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     stop: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     previous_starts: Vec<String>,
     #[serde(default)]
     installed: bool,
+    #[serde(default)]
+    windowless: bool,
+    #[serde(default)]
+    setup_failed: bool,
+    #[serde(default)]
+    setup_attempt: u64,
+    #[serde(default)]
+    probe_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    legacy_attempt: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cleanup_apps_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    previous_bootstraps: Vec<String>,
+    #[serde(skip)]
+    verified_binary: bool,
+    #[serde(skip)]
+    legacy_files_present: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
@@ -39,28 +67,47 @@ enum Mode {
     Unknown,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
+enum ProbeVersion {
+    #[serde(rename = "hub-cursor-v1")]
+    Legacy,
+    #[serde(rename = "hub-cursor-v2")]
+    Current,
+}
+
+#[derive(Clone, Copy)]
+struct CursorReport {
+    time: u128,
+    mode: Mode,
+    version: ProbeVersion,
+}
+
 #[derive(Default)]
 struct Sample {
     last_poll: Option<Instant>,
-    latest: Option<(u128, Mode)>,
+    latest: Option<CursorReport>,
     checked_at: Option<Instant>,
+    windowless: bool,
+    setup_failed: bool,
+    missing_since: Option<Instant>,
 }
 
 impl Sample {
-    fn report(&self) -> Option<(u128, Mode)> {
+    fn report(&self) -> Option<CursorReport> {
         self.latest
-            .filter(|(time, _)| epoch_millis().abs_diff(*time) < REPORT_MAX_AGE_MS)
+            .filter(|report| epoch_millis().abs_diff(report.time) < REPORT_MAX_AGE_MS)
     }
 
     fn mode(&self) -> Option<Mode> {
-        self.report().map(|(_, mode)| mode)
+        self.report().map(|report| report.mode)
     }
 
-    fn observe(&mut self, report: Option<(u128, Mode)>, started_at: Instant) {
+    fn observe(&mut self, report: Option<CursorReport>, started_at: Instant) {
         self.checked_at = None;
-        if let Some(report) =
-            report.filter(|(time, _)| self.latest.is_none_or(|(last, _)| *time >= last))
-        {
+        if let Some(report) = report.filter(|report| {
+            self.latest
+                .is_none_or(|last| report.version != last.version || report.time >= last.time)
+        }) {
             self.latest = Some(report);
             self.checked_at = Some(started_at);
         }
@@ -76,9 +123,10 @@ impl Sample {
                         .saturating_duration_since(checked_at)
                         .as_millis()
                 });
-        json!({"enabled": true, "mode": report.map(|(_, mode)| mode),
-            "sample_at": report.map(|(time, _)| time),
-            "checked_before_request_ms": checked_before_request_ms})
+        json!({"enabled": true, "mode": report.map(|report| report.mode),
+            "sample_at": report.map(|report| report.time), "probe_version": report.map(|report| report.version),
+            "checked_before_request_ms": checked_before_request_ms, "windowless": self.windowless,
+            "setup_failed": self.setup_failed})
     }
 }
 
@@ -89,12 +137,16 @@ fn epoch_millis() -> u128 {
         .as_millis()
 }
 
-fn report(name: &str, key: &hmac::Key, now: u128) -> Option<(u128, Mode)> {
+fn report(name: &str, key: &hmac::Key, now: u128) -> Option<CursorReport> {
     let (body, signature) = name.strip_suffix(".state")?.rsplit_once('_')?;
     let mut tag = [0; 32];
     hex::decode_to_slice(signature, &mut tag).ok()?;
     hmac::verify(key, body.as_bytes(), &tag).ok()?;
-    let (time, mode) = body.split_once('_')?;
+    let (observation, version) = match body.strip_prefix("v2_") {
+        Some(data) => (data, ProbeVersion::Current),
+        None => (body, ProbeVersion::Legacy),
+    };
+    let (time, mode) = observation.split_once('_')?;
     let time: u128 = time.parse().ok()?;
     if now.abs_diff(time) >= REPORT_MAX_AGE_MS {
         return None;
@@ -105,7 +157,172 @@ fn report(name: &str, key: &hmac::Key, now: u128) -> Option<(u128, Mode)> {
         "unknown" => Mode::Unknown,
         _ => return None,
     };
-    Some((time, mode))
+    Some(CursorReport {
+        time,
+        mode,
+        version,
+    })
+}
+
+enum ProbeReport {
+    Missing,
+    Present(CursorReport),
+}
+
+fn read_probe_report(result: &Value, setting: &Settings, setup: Setup) -> Option<ProbeReport> {
+    let path = state_directory(&setting.key);
+    let found = result["path"].as_str()?.replace('/', "\\");
+    let entries = result["entries"].as_array()?;
+    if found.eq_ignore_ascii_case(&path) {
+        let auth = hmac::Key::new(hmac::HMAC_SHA256, &setting.key);
+        let now = epoch_millis();
+        let mut legacy: Option<CursorReport> = None;
+        let mut current: Option<CursorReport> = None;
+        for report in entries
+            .iter()
+            .filter(|entry| entry["type"] == "file")
+            .filter_map(|entry| report(entry["name"].as_str()?, &auth, now))
+        {
+            let latest = match report.version {
+                ProbeVersion::Legacy => &mut legacy,
+                ProbeVersion::Current => &mut current,
+            };
+            if latest.is_none_or(|last| report.time >= last.time) {
+                *latest = Some(report);
+            }
+        }
+        // Prefer a usable observation from the new worker while the app still
+        // runs the old hooks. An unknown startup sample leaves the old worker in use.
+        let use_current = !setting.setup_failed
+            && setup != Setup::Failed
+            && current.is_some_and(|report| {
+                report.mode != Mode::Unknown || setting.windowless || setup == Setup::Ready
+            });
+        let selected = if use_current {
+            current
+        } else {
+            legacy.or(current)
+        };
+        Some(selected.map_or(ProbeReport::Missing, ProbeReport::Present))
+    } else if found.eq_ignore_ascii_case(STATE_PARENT) {
+        // Sunshine lists the parent when the requested probe directory is absent.
+        Some(ProbeReport::Missing)
+    } else {
+        None
+    }
+}
+
+async fn browse_probe_path(pairing: &Pairing, host: &PublicHost, path: &str) -> Option<Value> {
+    let uri = format!(
+        "/api/browse?type=file&path={}",
+        utf8_percent_encode(path, NON_ALPHANUMERIC)
+    );
+    tokio::time::timeout(
+        Duration::from_millis(900),
+        pairing.management_call(host, Method::GET, &uri, None),
+    )
+    .await
+    .ok()?
+    .ok()
+}
+
+async fn probe_files(pairing: &Pairing, host: &PublicHost, setting: &Settings) -> Option<Value> {
+    browse_probe_path(pairing, host, &state_directory(&setting.key)).await
+}
+
+fn probe_entries<'a>(result: &'a Value, setting: &Settings) -> Option<&'a [Value]> {
+    let path = state_directory(&setting.key);
+    if !result["path"]
+        .as_str()
+        .is_some_and(|found| found.replace('/', "\\").eq_ignore_ascii_case(&path))
+    {
+        return None;
+    }
+    Some(result["entries"].as_array()?.as_slice())
+}
+
+fn has_file(entries: &[Value], name: &str) -> bool {
+    entries
+        .iter()
+        .any(|entry| entry["type"] == "file" && entry["name"] == name)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Setup {
+    Pending,
+    Ready,
+    Failed,
+}
+
+fn probe_setup(entries: &[Value], setting: &Settings) -> Setup {
+    let prepared = has_file(entries, &setup_file(setting, "ready"));
+    if has_file(entries, &setup_file(setting, "failed"))
+        || ((prepared || setting.setup_attempt == 0)
+            && has_file(entries, &fault_file(&setting.key)))
+    {
+        Setup::Failed
+    } else if prepared
+        || (setting.setup_attempt == 0
+            && has_file(entries, &ready_file(&setting.key, NATIVE_PROBE_VERSION)))
+    {
+        Setup::Ready
+    } else {
+        Setup::Pending
+    }
+}
+
+// The installer signs the local ProgramData path. The folder and executable
+// names remain derived from the host's key, including for older installations.
+fn program_data(entries: &[Value], key: &[u8; 32]) -> Option<String> {
+    let auth = hmac::Key::new(hmac::HMAC_SHA256, key);
+    entries
+        .iter()
+        .filter(|entry| entry["type"] == "file")
+        .find_map(|entry| {
+            let name = entry["name"].as_str()?.strip_suffix(".root")?;
+            let (body, signature) = name.rsplit_once('_')?;
+            let path = String::from_utf8(URL_SAFE_NO_PAD.decode(body.strip_prefix("root_")?).ok()?)
+                .ok()?;
+            hmac::verify(&auth, body.as_bytes(), &hex::decode(signature).ok()?).ok()?;
+            let bytes = path.as_bytes();
+            (bytes.first()?.is_ascii_alphabetic()
+                && bytes.get(1..3) == Some(b":\\")
+                && !path.chars().any(char::is_control))
+            .then_some(path)
+        })
+}
+
+async fn probe_binary(
+    pairing: &Pairing,
+    host: &PublicHost,
+    setting: &Settings,
+    entries: &[Value],
+) -> Option<ProbeBinaries> {
+    let root = program_data(entries, &setting.key).unwrap_or_else(|| r"C:\ProgramData".into());
+    let folder = format!(
+        r"{}\{}",
+        root.trim_end_matches('\\'),
+        native_folder(&setting.key)
+    );
+    let files = browse_probe_path(pairing, host, &folder).await?;
+    let found = files["path"].as_str()?.replace('/', "\\");
+    if found.eq_ignore_ascii_case(&folder) {
+        let entries = files["entries"].as_array()?;
+        return Some(ProbeBinaries {
+            current: has_file(entries, NATIVE_EXECUTABLE),
+            legacy: has_file(entries, "cursor.exe"),
+        });
+    }
+    // Sunshine returns an existing parent when a requested directory is gone.
+    found
+        .eq_ignore_ascii_case(&root)
+        .then_some(ProbeBinaries::default())
+}
+
+#[derive(Default)]
+struct ProbeBinaries {
+    current: bool,
+    legacy: bool,
 }
 
 type CursorSample = Arc<tokio::sync::Mutex<Sample>>;
@@ -124,9 +341,20 @@ pub struct AutomaticMouse {
 
 impl AutomaticMouse {
     pub fn load(path: PathBuf) -> anyhow::Result<Self> {
+        let mut settings: BTreeMap<String, Settings> =
+            config::read_private_json(&path)?.unwrap_or_default();
+        for setting in settings.values_mut() {
+            if setting.probe_version.is_empty() || setting.probe_version == LEGACY_PROBE_VERSION {
+                setting.legacy_attempt = Some(setting.setup_attempt);
+                setting.probe_version = NATIVE_PROBE_VERSION.into();
+                setting.windowless = false;
+                setting.setup_failed = false;
+                setting.setup_attempt = 0;
+            }
+        }
         Ok(Self {
             state: Mutex::new(State {
-                settings: config::read_private_json(&path)?.unwrap_or_default(),
+                settings,
                 samples: BTreeMap::new(),
             }),
             path,
@@ -136,15 +364,46 @@ impl AutomaticMouse {
 
     pub fn status(&self, host: &str) -> Value {
         let state = self.state.lock().unwrap();
-        let enabled = state
+        let setting = state
             .settings
             .get(host)
-            .is_some_and(|settings| settings.installed);
-        let mode = state
+            .filter(|settings| settings.installed);
+        let sample = state
             .samples
             .get(host)
-            .and_then(|sample| sample.try_lock().ok()?.mode());
-        json!({"enabled": enabled, "mode": mode})
+            .and_then(|sample| sample.try_lock().ok());
+        let mode = sample.as_ref().and_then(|sample| sample.mode());
+        let windowless = setting.is_some_and(|settings| settings.windowless)
+            || sample.as_ref().is_some_and(|sample| sample.windowless);
+        let failed = setting.is_some_and(|settings| settings.setup_failed)
+            || sample.as_ref().is_some_and(|sample| sample.setup_failed);
+        json!({"enabled": setting.is_some(), "mode": mode, "windowless": windowless && !failed,
+            "setup_failed": failed})
+    }
+
+    pub async fn checked_status(&self, pairing: &Pairing, host: &PublicHost) -> Value {
+        let mut status = self.status(&host.id);
+        let setting = self.state.lock().unwrap().settings.get(&host.id).cloned();
+        if let Some(setting) = setting.filter(|setting| setting.installed && !setting.setup_failed)
+        {
+            if let Some(files) = probe_files(pairing, host, &setting).await {
+                let entries = probe_entries(&files, &setting).unwrap_or_default();
+                let setup = probe_setup(entries, &setting);
+                let ready = setting.windowless || setup == Setup::Ready;
+                if setup == Setup::Failed
+                    || (ready
+                        && probe_binary(pairing, host, &setting, entries)
+                            .await
+                            .is_some_and(|files| !files.current))
+                {
+                    status["setup_failed"] = json!(true);
+                    status["windowless"] = json!(false);
+                } else if ready && status["setup_failed"] != true {
+                    status["windowless"] = json!(true);
+                }
+            }
+        }
+        status
     }
 
     pub fn enabled(&self, host: &str) -> bool {
@@ -190,39 +449,101 @@ impl AutomaticMouse {
             current.last_poll = Some(started_at);
             // An interrupted or failed check must leave only the cached report.
             current.checked_at = None;
-            let path = state_directory(&setting.key);
-            let uri = format!(
-                "/api/browse?type=file&path={}",
-                utf8_percent_encode(&path, NON_ALPHANUMERIC)
-            );
-            let result = tokio::time::timeout(
-                Duration::from_millis(900),
-                pairing.management_call(host, Method::GET, &uri, None),
-            )
-            .await;
-            let latest = result.ok().and_then(Result::ok).and_then(|result| {
-                // Sunshine's picker returns the parent directory if the worker
-                // has not created its own directory. Do not examine that listing.
-                if result["path"]
-                    .as_str()
-                    .is_some_and(|found| found.eq_ignore_ascii_case(&path))
-                {
-                    let auth = hmac::Key::new(hmac::HMAC_SHA256, &setting.key);
-                    let now = epoch_millis();
-                    result["entries"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter(|entry| entry["type"] == "file")
-                        .filter_map(|entry| report(entry["name"].as_str()?, &auth, now))
-                        .max_by_key(|(time, _)| *time)
-                } else {
-                    None
-                }
+            let files = probe_files(pairing, host, &setting).await;
+            let setup = files.as_ref().map(|files| {
+                probe_setup(probe_entries(files, &setting).unwrap_or_default(), &setting)
             });
-            current.observe(latest, started_at);
+            let report = files
+                .as_ref()
+                .zip(setup)
+                .and_then(|(files, setup)| read_probe_report(files, &setting, setup));
+            if matches!(report, Some(ProbeReport::Missing)) {
+                current.missing_since.get_or_insert(started_at);
+            } else {
+                current.missing_since = None;
+            }
+            if let Some(setup) = setup {
+                let failed = setting.setup_failed || setup == Setup::Failed;
+                let missing = current.missing_since.is_some_and(|time| {
+                    started_at.saturating_duration_since(time) >= PROBE_START_GRACE
+                });
+                let upgrading = setting.legacy_attempt.is_some() && !setting.windowless;
+                // Give an existing worker time to report when the new installer fails.
+                current.setup_failed = missing || (failed && !upgrading);
+                current.windowless =
+                    !failed && !missing && (setting.windowless || setup == Setup::Ready);
+            }
+            let latest = match report {
+                Some(ProbeReport::Present(report)) => Some(report),
+                _ => None,
+            };
+            if current.setup_failed {
+                current.latest = None;
+                current.checked_at = None;
+            } else {
+                current.observe(latest, started_at);
+            }
         }
         current.response(requested_at)
+    }
+
+    pub async fn empty_desktop_missing_probe(
+        &self,
+        pairing: &Pairing,
+        host: &PublicHost,
+        title: &str,
+    ) -> ApiResult<bool> {
+        let setting = self.state.lock().unwrap().settings.get(&host.id).cloned();
+        let Some(setting) = setting.filter(|setting| setting.installed && !setting.setup_failed)
+        else {
+            return Ok(false);
+        };
+        let Some(files) = probe_files(pairing, host, &setting).await else {
+            return Ok(false);
+        };
+        let setup = probe_setup(
+            probe_entries(&files, &setting).unwrap_or_default(),
+            &setting,
+        );
+        if setup == Setup::Failed
+            || !matches!(
+                read_probe_report(&files, &setting, setup),
+                Some(ProbeReport::Missing)
+            )
+        {
+            return Ok(false);
+        }
+        let data = pairing
+            .management_call(host, Method::GET, "/api/apps", None)
+            .await?;
+        let Some(apps) = data["apps"].as_array() else {
+            return Ok(false);
+        };
+        let mut matches = apps.iter().filter(|app| app["name"] == title);
+        let Some(desktop) = matches.next().filter(|_| matches.next().is_none()) else {
+            return Ok(false);
+        };
+        if !plain_desktop(desktop, &setting) {
+            return Ok(false);
+        }
+        if desktop["exclude-global-prep-cmd"].as_bool() != Some(true) {
+            let config = pairing
+                .management_call(host, Method::GET, "/api/config", None)
+                .await?;
+            if !config["global_prep_cmd"].is_null()
+                && !config["global_prep_cmd"]
+                    .as_array()
+                    .is_some_and(Vec::is_empty)
+                && !config["global_prep_cmd"].as_str().is_some_and(|value| {
+                    value.trim().is_empty()
+                        || serde_json::from_str::<Vec<Value>>(value)
+                            .is_ok_and(|commands| commands.is_empty())
+                })
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     // The API holds the host lock for this read-modify-write.
@@ -231,6 +552,7 @@ impl AutomaticMouse {
         pairing: &Pairing,
         host: &PublicHost,
         enabled: bool,
+        retry: bool,
     ) -> ApiResult<Value> {
         let existing = self.state.lock().unwrap().settings.get(&host.id).cloned();
         let mut setting = match existing {
@@ -252,12 +574,21 @@ impl AutomaticMouse {
             }
         };
 
-        if enabled && setting.upgrade_worker() {
+        if retry {
+            setting.retry();
+            // Keep the new attempt's identity even if only some apps are updated.
             self.save(&host.id, Some(setting.clone())).await?;
+        } else if enabled {
+            self.refresh_setup(pairing, host, &mut setting).await;
+        }
+        if enabled {
+            self.prepare_cleanup_watcher(pairing, host, &mut setting)
+                .await?;
         }
         sync_commands(pairing, host, &setting, enabled, None).await?;
         setting.installed = enabled;
-        self.save(&host.id, enabled.then_some(setting)).await?;
+        self.save(&host.id, Some(setting.clone())).await?;
+        self.signal_cleanup(pairing, host, &setting).await;
         Ok(self.status(&host.id))
     }
 
@@ -276,12 +607,166 @@ impl AutomaticMouse {
             .filter(|setting| setting.installed)
             .cloned();
         if let Some(mut setting) = setting {
-            if setting.upgrade_worker() {
-                self.save(&host.id, Some(setting.clone())).await?;
+            let change = self.refresh_setup(pairing, host, &mut setting).await;
+            if change {
+                self.apply_setup_change(pairing, host, &setting).await?;
+                if !setting.windowless {
+                    return Ok(());
+                }
             }
+            self.prepare_cleanup_watcher(pairing, host, &mut setting)
+                .await?;
             sync_commands(pairing, host, &setting, true, Some(title)).await?;
         }
         Ok(())
+    }
+
+    pub fn setup_pending(&self, host: &str) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .settings
+            .get(host)
+            .is_some_and(|setting| {
+                setting.installed
+                    && !setting.setup_failed
+                    && (!setting.windowless || setting.cleanup_apps_file.is_some())
+            })
+    }
+
+    // The API holds the host lock and has checked that Sunshine is idle.
+    pub async fn finish_setup(&self, pairing: &Pairing, host: &PublicHost) -> ApiResult<()> {
+        let setting = self
+            .state
+            .lock()
+            .unwrap()
+            .settings
+            .get(&host.id)
+            .filter(|setting| {
+                setting.installed
+                    && !setting.setup_failed
+                    && (!setting.windowless || setting.cleanup_apps_file.is_some())
+            })
+            .cloned();
+        if let Some(mut setting) = setting {
+            if self.refresh_setup(pairing, host, &mut setting).await {
+                self.apply_setup_change(pairing, host, &setting).await?;
+            } else if setting.windowless && setting.verified_binary {
+                if setting.legacy_files_present {
+                    self.signal_cleanup(pairing, host, &setting).await;
+                } else {
+                    setting.cleanup_apps_file = None;
+                    self.save(&host.id, Some(setting)).await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn apply_setup_change(
+        &self,
+        pairing: &Pairing,
+        host: &PublicHost,
+        setting: &Settings,
+    ) -> ApiResult<()> {
+        if !setting.windowless {
+            // Preserve the attempt identity even if only some writes succeed.
+            self.save(&host.id, Some(setting.clone())).await?;
+        }
+        sync_commands(pairing, host, setting, true, None).await?;
+        if setting.windowless {
+            // The old binary must stay usable until every app has been migrated.
+            self.save(&host.id, Some(setting.clone())).await?;
+            self.signal_cleanup(pairing, host, setting).await;
+        }
+        Ok(())
+    }
+
+    async fn prepare_cleanup_watcher(
+        &self,
+        pairing: &Pairing,
+        host: &PublicHost,
+        setting: &mut Settings,
+    ) -> ApiResult<()> {
+        if setting.windowless
+            || setting.setup_failed
+            || setting.legacy_attempt.is_none()
+            || setting.cleanup_apps_file.is_some()
+        {
+            return Ok(());
+        }
+        if let Ok(config) = pairing
+            .management_call(host, Method::GET, "/api/config", None)
+            .await
+        {
+            let path = config["file_apps"]
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .unwrap_or("apps.json");
+            setting.remember_bootstrap();
+            setting.cleanup_apps_file = Some(path.to_owned());
+            self.save(&host.id, Some(setting.clone())).await?;
+        }
+        Ok(())
+    }
+
+    async fn signal_cleanup(&self, pairing: &Pairing, host: &PublicHost, setting: &Settings) {
+        if !setting.installed
+            || !setting.windowless
+            || !setting.legacy_files_present
+            || setting.cleanup_apps_file.is_none()
+        {
+            return;
+        }
+        if let Err(error) = acknowledge_cleanup(pairing, host, setting).await {
+            eprintln!("无法通知 Windows 清理旧自动鼠标探针：{error}");
+        }
+    }
+
+    async fn refresh_setup(
+        &self,
+        pairing: &Pairing,
+        host: &PublicHost,
+        setting: &mut Settings,
+    ) -> bool {
+        setting.verified_binary = false;
+        setting.legacy_files_present = false;
+        if setting.setup_failed {
+            return false;
+        }
+        let Some(files) = probe_files(pairing, host, setting).await else {
+            return false;
+        };
+        let entries = probe_entries(&files, setting).unwrap_or_default();
+        match probe_setup(entries, setting) {
+            Setup::Failed => {
+                setting.setup_failed = true;
+                setting.windowless = false;
+                return true;
+            }
+            Setup::Pending if !setting.windowless => return false,
+            _ => {}
+        }
+        match probe_binary(pairing, host, setting, entries).await {
+            Some(files) if !files.current => {
+                setting.retry();
+                true
+            }
+            Some(files) => {
+                setting.verified_binary = true;
+                setting.legacy_files_present = files.legacy
+                    || entries.iter().any(|entry| {
+                        entry["type"] == "file"
+                            && entry["name"]
+                                .as_str()
+                                .is_some_and(|name| legacy_marker(name, &setting.key))
+                    });
+                let changed = !setting.windowless;
+                setting.windowless = true;
+                changed
+            }
+            None => false,
+        }
     }
 
     async fn save(&self, host: &str, setting: Option<Settings>) -> ApiResult<()> {
@@ -305,157 +790,71 @@ impl AutomaticMouse {
     }
 }
 
-fn powershell(script: &str) -> String {
-    let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    format!(
-        "powershell.exe -NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand {}",
-        STANDARD.encode(bytes)
-    )
-}
-
 fn state_directory(key: &[u8; 32]) -> String {
-    format!(
-        "C:\\Users\\Public\\Documents\\HubCursor-{}",
-        hex::encode(&key[..8])
-    )
+    format!("{STATE_PARENT}\\HubCursor-{}", hex::encode(&key[..8]))
 }
 
-fn start_command(key: &[u8; 32]) -> String {
-    let tag = hex::encode(&key[..8]);
-    let script = include_str!("windows_cursor.ps1")
-        .replace("@KEY@", &STANDARD.encode(key))
-        .replace("@TAG@", &tag);
-    powershell(&script)
+fn ready_file(key: &[u8; 32], version: &str) -> String {
+    format!("{version}_{}.ready", sign(key, version))
+}
+
+fn setup_file(setting: &Settings, status: &str) -> String {
+    let name = format!("{NATIVE_PROBE_VERSION}-{}-{status}", setting.setup_attempt);
+    signed_setup_file(&setting.key, &name)
+}
+
+fn signed_setup_file(key: &[u8; 32], name: &str) -> String {
+    format!("{name}_{}.setup", sign(key, name))
+}
+
+fn fault_file(key: &[u8; 32]) -> String {
+    signed_setup_file(key, "hub-cursor-v2-fault")
+}
+
+fn legacy_marker(name: &str, key: &[u8; 32]) -> bool {
+    if name == ready_file(key, LEGACY_PROBE_VERSION) {
+        return true;
+    }
+    if let Some((body, signature)) = name.strip_suffix(".setup").and_then(|s| s.rsplit_once('_')) {
+        let owned_name = body == "hub-cursor-v1-fault"
+            || body.strip_prefix("hub-cursor-v1-").is_some_and(|rest| {
+                rest.split_once('-').is_some_and(|(attempt, status)| {
+                    attempt.parse::<u64>().is_ok() && matches!(status, "ready" | "failed")
+                })
+            });
+        return owned_name && signature.eq_ignore_ascii_case(&sign(key, body));
+    }
+    name.split_once('_')
+        .and_then(|(time, _)| time.parse().ok())
+        .is_some_and(|time| report(name, &hmac::Key::new(hmac::HMAC_SHA256, key), time).is_some())
+}
+
+fn sign(key: &[u8; 32], message: &str) -> String {
+    hex::encode(hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), message.as_bytes()).as_ref())
+}
+
+fn native_folder(key: &[u8; 32]) -> String {
+    let id = sign(key, "hub-cursor-v1-install-directory");
+    format!("SunshineHubCursor-{}", &id[..32])
 }
 
 fn settings(key: [u8; 32]) -> Settings {
-    let tag = hex::encode(&key[..8]);
-    let stop = format!(
-        "try {{ $s = [Threading.EventWaitHandle]::OpenExisting('Local\\HubCursor-{tag}'); [void]$s.Set(); $s.Dispose() }} catch {{}}"
-    );
     Settings {
         key,
-        start: start_command(&key),
-        stop: powershell(&stop),
+        start: String::new(),
+        stop: String::new(),
         previous_starts: Vec::new(),
         installed: false,
+        windowless: false,
+        setup_failed: false,
+        setup_attempt: 0,
+        probe_version: NATIVE_PROBE_VERSION.into(),
+        legacy_attempt: None,
+        cleanup_apps_file: None,
+        previous_bootstraps: Vec::new(),
+        verified_binary: false,
+        legacy_files_present: false,
     }
-}
-
-impl Settings {
-    fn upgrade_worker(&mut self) -> bool {
-        let current = start_command(&self.key);
-        if self.start == current {
-            return false;
-        }
-        let previous = std::mem::replace(&mut self.start, current);
-        if !self.previous_starts.contains(&previous) {
-            self.previous_starts.push(previous);
-        }
-        true
-    }
-}
-
-async fn sync_commands(
-    pairing: &Pairing,
-    host: &PublicHost,
-    setting: &Settings,
-    enabled: bool,
-    title: Option<&str>,
-) -> ApiResult<()> {
-    let mut writes = 0;
-    let mut limit = None;
-    loop {
-        let data = pairing
-            .management_call(host, Method::GET, "/api/apps", None)
-            .await?;
-        let mut apps = data["apps"]
-            .as_array()
-            .ok_or_else(|| ApiError::upstream("Sunshine 未返回应用列表"))?
-            .clone();
-        let max_writes = *limit.get_or_insert(apps.len());
-        let mut changes = Vec::new();
-        for (index, entry) in apps.iter_mut().enumerate() {
-            if title.is_some_and(|title| entry["name"].as_str() != Some(title)) {
-                continue;
-            }
-            if update_commands(entry, setting, enabled)? {
-                entry["index"] = json!(index);
-                changes.push(entry);
-            }
-        }
-        let Some(entry) = changes.first() else {
-            return Ok(());
-        };
-        if writes >= max_writes {
-            return Err(ApiError::conflict(
-                "Sunshine 应用列表已变化，请重试自动鼠标设置",
-            ));
-        }
-        let result = pairing
-            .management_call(host, Method::POST, "/api/apps", Some((*entry).clone()))
-            .await?;
-        if result["status"].as_bool() != Some(true) {
-            return Err(ApiError::upstream("Sunshine 未确认保存自动鼠标"));
-        }
-        if changes.len() == 1 {
-            return Ok(());
-        }
-        // Sunshine sorts its applications after each save, so the indexes must be read again.
-        writes += 1;
-    }
-}
-
-fn update_commands(entry: &mut Value, setting: &Settings, enabled: bool) -> ApiResult<bool> {
-    let stop = json!({"do": "", "undo": setting.stop, "elevated": false});
-    let start = json!(setting.start);
-    let mut changed = false;
-    for (field, command) in [("detached", start), ("prep-cmd", stop)] {
-        let object = entry
-            .as_object_mut()
-            .ok_or_else(|| ApiError::upstream("Sunshine 返回的应用无法编辑"))?;
-        if !enabled && !object.contains_key(field) {
-            continue;
-        }
-        let values = object.entry(field).or_insert_with(|| json!([]));
-        let commands = values
-            .as_array_mut()
-            .ok_or_else(|| ApiError::upstream("Sunshine 应用的命令格式无法识别"))?;
-        let len = commands.len();
-        let owned = |installed: &Value| {
-            if field == "prep-cmd" {
-                installed["undo"].as_str() == Some(&setting.stop)
-            } else {
-                installed == &command
-                    || installed.as_str().is_some_and(|line| {
-                        setting
-                            .previous_starts
-                            .iter()
-                            .any(|previous| previous == line)
-                    })
-            }
-        };
-        if enabled {
-            if field == "detached" {
-                // Swap exactly our old worker, preserving any existing launch commands.
-                commands.retain(|entry| entry == &command || !owned(entry));
-                changed |= commands.len() != len;
-            }
-            if !commands.iter().any(|entry| {
-                if field == "detached" {
-                    entry == &command
-                } else {
-                    owned(entry)
-                }
-            }) {
-                commands.push(command);
-            }
-        } else {
-            commands.retain(|installed| !owned(installed));
-        }
-        changed |= commands.len() != len;
-    }
-    Ok(changed)
 }
 
 #[cfg(test)]
@@ -491,7 +890,14 @@ mod tests {
     fn cached_cursor_reports_retain_the_time_of_the_actual_check() {
         let now = Instant::now();
         let mut sample = Sample::default();
-        sample.observe(Some((epoch_millis(), Mode::Desktop)), now);
+        sample.observe(
+            Some(CursorReport {
+                time: epoch_millis(),
+                mode: Mode::Desktop,
+                version: ProbeVersion::Current,
+            }),
+            now,
+        );
         let later = now + Duration::from_millis(40);
         assert_eq!(sample.response(now)["checked_before_request_ms"], 0);
         assert_eq!(sample.response(later)["checked_before_request_ms"], 40);
@@ -501,25 +907,61 @@ mod tests {
     }
 
     #[test]
-    fn upgrades_only_the_saved_worker_and_can_remove_both_versions() {
-        let mut setting = settings([7; 32]);
-        let legacy = "old Hub worker";
-        setting.start = legacy.into();
-        let before = json!({
-            "name": "Example",
-            "detached": ["keep.exe", legacy],
-            "prep-cmd": [{"do": "prepare", "undo": "undo", "elevated": false}]
+    fn reports_from_an_unready_or_failed_upgrade_keep_the_legacy_worker_available() {
+        let setting = settings([7; 32]);
+        let now = epoch_millis();
+        let entry = |body: String| json!({"type": "file", "name": format!("{body}_{}.state", sign(&setting.key, &body))});
+        let files = json!({
+            "path": state_directory(&setting.key),
+            "entries": [entry(format!("{now}_desktop")), entry(format!("v2_{now}_unknown"))]
         });
-        let mut app = before.clone();
-        assert!(setting.upgrade_worker());
-        assert!(!setting.upgrade_worker());
-        assert!(update_commands(&mut app, &setting, true).unwrap());
-        assert_eq!(app["detached"], json!(["keep.exe", setting.start]));
-        assert_eq!(app["prep-cmd"][0], before["prep-cmd"][0]);
-        assert!(!update_commands(&mut app, &setting, true).unwrap());
-        app["detached"].as_array_mut().unwrap().push(json!(legacy));
-        assert!(update_commands(&mut app, &setting, false).unwrap());
-        assert_eq!(app["detached"], json!(["keep.exe"]));
-        assert_eq!(app["prep-cmd"], before["prep-cmd"]);
+        for setup in [Setup::Pending, Setup::Failed] {
+            assert!(matches!(
+                read_probe_report(&files, &setting, setup),
+                Some(ProbeReport::Present(CursorReport {
+                    version: ProbeVersion::Legacy,
+                    mode: Mode::Desktop,
+                    ..
+                }))
+            ));
+        }
+        assert!(matches!(
+            read_probe_report(&files, &setting, Setup::Ready),
+            Some(ProbeReport::Present(CursorReport {
+                version: ProbeVersion::Current,
+                mode: Mode::Unknown,
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn cleanup_only_recognizes_signed_legacy_cursor_markers() {
+        let setting = settings([7; 32]);
+        let key = &setting.key;
+        let body = "123456_desktop";
+        assert!(legacy_marker(&ready_file(key, LEGACY_PROBE_VERSION), key));
+        assert!(legacy_marker(
+            &signed_setup_file(key, "hub-cursor-v1-2-failed"),
+            key
+        ));
+        assert!(legacy_marker(
+            &format!("{body}_{}.state", sign(key, body)),
+            key
+        ));
+        assert!(!legacy_marker(
+            &signed_setup_file(&[8; 32], "hub-cursor-v1-2-failed"),
+            key
+        ));
+        assert!(!legacy_marker(&setup_file(&setting, "ready"), key));
+        assert!(!legacy_marker(
+            &signed_setup_file(key, "hub-cursor-v1-2-custom"),
+            key
+        ));
+        let body = "v2_123456_desktop";
+        assert!(!legacy_marker(
+            &format!("{body}_{}.state", sign(key, body)),
+            key
+        ));
     }
 }

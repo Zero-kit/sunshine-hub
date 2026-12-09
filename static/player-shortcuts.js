@@ -28,10 +28,12 @@ export function escapeInput({ tap, hold, delay = 700 }) {
     }
     if (event.key !== "Escape") return false;
     const capture = focused && !browserOwnsEscape;
+    const browserEscape = focused && browserOwnsEscape;
     if (event.type === "keydown") {
       if (event.repeat) {
         // The browser may have consumed the initial press while unlocking.
         swallowRelease ||= focused;
+        if (browserEscape) return "browser";
         return swallowRelease;
       }
       cancel();
@@ -43,9 +45,9 @@ export function escapeInput({ tap, hold, delay = 700 }) {
           hold();
         }, delay);
       }
-      return capture;
+      return browserEscape ? "browser" : capture;
     }
-    if (!swallowRelease) return focused;
+    if (!swallowRelease) return browserEscape ? "browser" : focused;
     swallowRelease = false;
     const down = started;
     cancel();
@@ -53,7 +55,7 @@ export function escapeInput({ tap, hold, delay = 700 }) {
       if (event.timeStamp - down >= delay) hold();
       else tap();
     }
-    return true;
+    return browserEscape ? "browser" : true;
   }
 
   return { handle, cancel };

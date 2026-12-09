@@ -48,9 +48,12 @@ test("Escape repeats after a native pointer unlock never become a remote Escape"
   assert.equal(keys.handle(escape("keyup", 100), stream), true);
   assert.equal(keys.handle(escape("keydown", 400, true), stream), true);
   assert.equal(keys.handle(escape("keyup", 600), stream), true);
-  assert.equal(keys.handle(escape("keydown", 800), browser), false);
+  assert.equal(keys.handle(escape("keydown", 800), browser), "browser");
+  assert.equal(keys.handle(escape("keydown", 850, true), browser), "browser");
   assert.equal(keys.handle(escape("keyup", 900), stream), true);
   assert.deepEqual(events, []);
+  assert.equal(keys.handle(escape("keydown", 950), browser), "browser");
+  assert.equal(keys.handle(escape("keyup", 970), browser), "browser");
   assert.equal(keys.handle(escape("keydown", 1100), stream), true);
   assert.equal(keys.handle(escape("keyup", 1200), stream), true);
   assert.deepEqual(events, ["remote"]);

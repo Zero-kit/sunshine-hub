@@ -170,6 +170,8 @@ test("losing the host cursor state immediately prevents new capture and then rel
   now += 1500;
   assert.equal(mouse.update("game", now, 1001), "unavailable");
   assert.equal(mouse.canCapture(), false);
+  assert.equal(mouse.desktopFallback(), false);
+  assert.equal(mouse.canSendAbsolute(true), false);
   assert.equal(mouse.update("desktop", now, 1002), "desktop");
   assert.equal(mouse.canCapture(), false);
   assert.equal(mouse.update("game", now, 1003), "game");
@@ -177,6 +179,35 @@ test("losing the host cursor state immediately prevents new capture and then rel
   mouse.reset();
   assert.equal(mouse.update(null), null);
   assert.equal(mouse.canCapture(), false);
+});
+
+test("a new probe takes over immediately even if the previous probe reported more recently", () => {
+  const mouse = automaticCursorState(() => 100);
+  assert.equal(mouse.update("desktop", 100, 1002, "hub-cursor-v1"), "desktop");
+  assert.equal(mouse.update("game", 100, 1000, "hub-cursor-v2"), "game");
+  assert.equal(mouse.canCapture(), true);
+  assert.equal(mouse.update("desktop", 100, 999, "hub-cursor-v2"), "game");
+  assert.equal(mouse.canCapture(), false);
+});
+
+test("a missing desktop cursor probe falls back to absolute input without recapturing", () => {
+  for (const previous of [null, "desktop"]) {
+    let now = 0;
+    const mouse = automaticCursorState(() => now);
+    if (previous) mouse.update(previous, now, 1000);
+    assert.equal(mouse.update(null), previous);
+    now = 1499;
+    assert.equal(mouse.desktopFallback(), false);
+    now += 1;
+    assert.equal(mouse.update(null), "unavailable");
+    assert.equal(mouse.desktopFallback(), true);
+    assert.equal(mouse.canSendAbsolute(), true);
+    assert.equal(mouse.canCapture(), false);
+    mouse.remoteAction();
+    assert.equal(mouse.update("desktop", now, 1001), "desktop");
+    assert.equal(mouse.desktopFallback(), false);
+    assert.equal(mouse.canSendAbsolute(), true);
+  }
 });
 
 test("an action in desktop mode holds absolute moves until a later cursor check", () => {

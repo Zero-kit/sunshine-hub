@@ -196,7 +196,9 @@ pub(super) fn stream_log_event(line: &str) -> Option<StreamLogEvent> {
                 .and_then(|count| count.parse().ok()),
         )),
         message if message.starts_with("Sunshine version:") => Some(ServerStarted),
-        message if message.starts_with("Executing [") => Some(AppStarted),
+        message if message.starts_with("Executing [") || message.starts_with("Executing: [") => {
+            Some(AppStarted)
+        }
         _ => None,
     }
 }
@@ -223,12 +225,34 @@ pub async fn stream_activity_since(
     host: &PublicHost,
     checkpoint: &str,
 ) -> ApiResult<StreamActivity> {
-    let log = pairing.management_log(host).await?;
-    let log = std::str::from_utf8(&log).map_err(|_| ApiError::upstream("Sunshine 日志编码无效"))?;
-    if !log.ends_with('\n') {
+    let bytes = pairing.management_log(host).await?;
+    Ok(stream_log_activity(
+        complete_stream_log(&bytes)?,
+        checkpoint,
+    ))
+}
+
+pub async fn idle_desktop_session(pairing: &Pairing, host: &PublicHost) -> ApiResult<bool> {
+    let bytes = pairing.management_log(host).await?;
+    let log = complete_stream_log(&bytes)?;
+    let checkpoint = log.lines().rev().find(|line| {
+        matches!(
+            stream_log_event(line),
+            Some(StreamLogEvent::ServerStarted | StreamLogEvent::AppStarted)
+        )
+    });
+    Ok(checkpoint.is_some_and(|line| {
+        line.ends_with("]: Info: Executing [Desktop]")
+            && stream_log_activity(log, line) == StreamActivity::Idle
+    }))
+}
+
+fn complete_stream_log(log: &[u8]) -> ApiResult<&str> {
+    let text = std::str::from_utf8(log).map_err(|_| ApiError::upstream("Sunshine 日志编码无效"))?;
+    if !text.ends_with('\n') {
         return Err(ApiError::upstream("Sunshine 日志响应不完整"));
     }
-    Ok(stream_log_activity(log, checkpoint))
+    Ok(text)
 }
 
 fn stream_log_activity(log: &str, checkpoint: &str) -> StreamActivity {

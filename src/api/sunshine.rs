@@ -61,9 +61,14 @@ pub(super) async fn route(
                 return Err(missing());
             }
             if mutate {
-                let enabled = json_body(request).await?["enabled"]
+                let body = json_body(request).await?;
+                let enabled = body["enabled"]
                     .as_bool()
                     .ok_or_else(|| ApiError::bad("请选择开启或关闭自动鼠标"))?;
+                let retry = body["retry"].as_bool() == Some(true);
+                if retry && !enabled {
+                    return Err(ApiError::bad("请先开启自动鼠标"));
+                }
                 let app = Arc::clone(&app);
                 tokio::spawn(async move {
                     let _guard = app.host_lock(&host.id).lock_owned().await;
@@ -74,13 +79,15 @@ pub(super) async fn route(
                         ));
                     }
                     app.automatic_mouse
-                        .configure(&app.pairing, &host, enabled)
+                        .configure(&app.pairing, &host, enabled, retry)
                         .await
                 })
                 .await
                 .map_err(ApiError::internal)??
             } else {
-                app.automatic_mouse.status(&host.id)
+                app.automatic_mouse
+                    .checked_status(&app.pairing, &host)
+                    .await
             }
         }
         (false, "stream-display") => {
@@ -157,11 +164,16 @@ pub(super) async fn route(
                                 management::end_session(pairing, &host).await?;
                                 discovery.wait_for_idle(&id, CONFIRM_CLOSE_WAIT).await
                             };
+                            if state.as_deref() == Some("free") {
+                                app.finish_idle_mouse_setup(&host).await;
+                            }
                             json!({"ok": true, "state": state.as_deref().unwrap_or("unknown")})
                         }
                         "manage/session/end" => {
                             let result = management::end_session(pairing, &host).await?;
-                            discovery.refresh_host(&host).await;
+                            if discovery.refresh_host(&host).await.as_deref() == Some("free") {
+                                app.finish_idle_mouse_setup(&host).await;
+                            }
                             result
                         }
                         _ => {

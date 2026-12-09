@@ -176,19 +176,23 @@ export function gameMouse({ document, surface, getMode, setMode, send, announce,
 export function automaticCursorState(now = () => performance.now()) {
   let lastMode = null;
   let lastSampleAt = null;
+  let lastProbeVersion = null;
   let missingSince = null;
   let waitForDesktopSampleAfter = null;
 
-  function update(mode, checkedAt = now(), sampleAt = null) {
+  function update(mode, checkedAt = now(), sampleAt = null, probeVersion = null) {
     const time = now();
     const expired = missingSince !== null && time - missingSince >= CURSOR_LOSS_GRACE_MS;
-    const older = sampleAt !== null && lastSampleAt !== null && sampleAt < lastSampleAt;
+    const comparable = probeVersion === lastProbeVersion && sampleAt !== null && lastSampleAt !== null;
+    const older = comparable && sampleAt < lastSampleAt;
     // A successful lookup can return the same Windows observation. Require new
     // evidence before recapturing after a gap, even if that lookup is recent.
-    const repeated = sampleAt !== null && sampleAt === lastSampleAt;
+    const repeated = comparable && sampleAt === lastSampleAt;
     const waitingForNewSample = missingSince !== null && repeated && (mode === "game" || expired);
     if (checkedAt !== null && !older && !waitingForNewSample && (mode === "game" || mode === "desktop")) {
       lastMode = mode;
+      if (probeVersion !== lastProbeVersion) lastSampleAt = null;
+      lastProbeVersion = probeVersion;
       if (sampleAt !== null) lastSampleAt = sampleAt;
       missingSince = null;
       if (mode === "game" || (waitForDesktopSampleAfter !== null && checkedAt >= waitForDesktopSampleAfter)) {
@@ -203,21 +207,27 @@ export function automaticCursorState(now = () => performance.now()) {
   function reset() {
     lastMode = null;
     lastSampleAt = null;
+    lastProbeVersion = null;
     missingSince = null;
     waitForDesktopSampleAfter = null;
   }
 
   function remoteAction(canActivate = true) {
-    if (lastMode === "desktop" && canActivate) {
+    if (missingSince === null && lastMode === "desktop" && canActivate) {
       waitForDesktopSampleAfter = now() + CURSOR_SWITCH_SETTLE_MS;
     }
   }
 
+  function desktopFallback() {
+    return lastMode !== "game" && missingSince !== null && now() - missingSince >= CURSOR_LOSS_GRACE_MS;
+  }
+
   return {
-    update, reset, remoteAction,
+    update, reset, remoteAction, desktopFallback,
     canCapture: () => missingSince === null && lastMode === "game",
-    canSendAbsolute: (dragging = false) => missingSince === null && lastMode === "desktop" &&
-      (dragging || waitForDesktopSampleAfter === null),
+    canSendAbsolute: (dragging = false) => desktopFallback() ||
+      (missingSince === null && lastMode === "desktop" &&
+        (dragging || waitForDesktopSampleAfter === null)),
   };
 }
 

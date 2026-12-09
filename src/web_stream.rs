@@ -234,7 +234,7 @@ impl LaunchOptions {
 
 pub struct StreamApp {
     gateway_host: u32,
-    app_id: u32,
+    pub app_id: u32,
     pub title: String,
 }
 

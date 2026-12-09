@@ -79,6 +79,13 @@ class Fixture(BaseHTTPRequestHandler):
             if getattr(self.server, "cursor_browse_failed", False):
                 return self.respond({}, 503)
             parent = parse_qs(urlsplit(self.path).query)["path"][0]
+            if "\\SunshineHubCursor-" in parent:
+                binaries = []
+                if getattr(self.server, "cursor_binary_present", True):
+                    binaries.append({"type": "file", "name": "cursor-v2.exe"})
+                if getattr(self.server, "cursor_legacy_present", False):
+                    binaries.append({"type": "file", "name": "cursor.exe"})
+                return self.respond({"path": parent, "entries": binaries})
             return self.respond({"path": parent, "entries": getattr(self.server, "cursor_reports", [])})
         if self.path == "/api/apps":
             return self.respond({"apps": self.server.apps, "env": {"TEST": "keep"}})
@@ -122,6 +129,8 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond({"status": True})
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         if self.path == "/api/apps":
+            if body["name"] == getattr(self.server, "reject_cursor_app", None):
+                return self.respond({"status": False})
             index = body.pop("index")
             if index == -1:
                 self.server.apps.append(body)
@@ -205,6 +214,9 @@ class GatewayFixture(Fixture):
         assert self.headers["X-Hub-Stream-" + "a" * 48] == "Hub-Web"
         if self.path == "/watch/api/host/stream/webrtc":
             self.rfile.read(int(self.headers["Content-Length"]))
+            if getattr(self.server, "inspect_rtc_offer", None):
+                self.server.inspect_rtc_offer()
+                return self.respond({}, 409)
             self.server.rtc_live = True
             return self.respond(b"fixture-sdp", 201, {"Location": self.path + "/42",
                                                     "Content-Type": "application/sdp"})
@@ -689,7 +701,7 @@ def verify_sunshine_setup(binary, directory):
                 assert status == 303 and params["appId"] == ["456"] and re.fullmatch(r"[0-9a-f]{32}", params["hubLaunch"][0])
                 assert (params["fps"], params["bitrate"], params["hdr"], params["dataTransport"]) == (
                     ["120"], ["25000"], ["true"], ["websocket"])
-                verify_automatic_mouse(port, auth, sunshine, discovery, directory)
+                verify_automatic_mouse(port, auth, sunshine, discovery, gateway, directory)
                 verify_management(port, auth, sunshine, discovery)
                 verify_page_close(port, auth, sunshine, discovery, gateway)
                 verify_gateway_address_change(port, auth, gateway, mappings)
@@ -736,6 +748,7 @@ def verify_sunshine_setup(binary, directory):
                 wait_for(lambda: sum(path == "/api/apps/close" for _, path, _ in sunshine.requests) == ends_before_restart + 1,
                          wait_seconds=9)
                 wait_for(lambda: request(port, "/api/hosts", auth)[1]["hosts"][0]["state"] == "free", wait_seconds=9)
+            verify_legacy_cursor_migration(binary, env, port, auth, sunshine, discovery, directory)
     print("Sunshine first-run setup and management checks passed.")
 
 
@@ -746,6 +759,7 @@ def verify_management(port, auth, sunshine, discovery):
     restart = base + "restart"
     force_restart = restart + "/force"
     end_session = base + "session/end"
+    prior_closes = sum(path == "/api/apps/close" for _, path, _ in sunshine.requests)
     remote = {"Host": f"hub.local:{port}", "Origin": f"http://hub.local:{port}"}
     assert request(port, apps, headers=remote)[0] == 401
     status, result = request(port, apps, auth, headers=remote)
@@ -787,7 +801,7 @@ def verify_management(port, auth, sunshine, discovery):
     sunshine.on_close_app = lambda: setattr(discovery, "stream_state", b"SUNSHINE_SERVER_FREE")
     assert request(port, end_session, auth)[0] == 404
     assert request(port, end_session, auth, body={}) == (200, {"ok": True})
-    assert any(path == "/api/apps/close" for _, path, _ in sunshine.requests)
+    assert sum(path == "/api/apps/close" for _, path, _ in sunshine.requests) == prior_closes + 1
     hosts = request(port, "/api/hosts", auth)[1]["hosts"]
     assert next(host for host in hosts if host["id"] == HOST_ID)["state"] == "free"
 
@@ -802,9 +816,9 @@ def verify_management(port, auth, sunshine, discovery):
         assert request(port, confirmed_end, auth, body={})[0] == 409
         discovery.stream_state = b"SUNSHINE_SERVER_FREE"
         assert pending.result() == (200, {"ok": True, "state": "free"})
-    assert sum(path == "/api/apps/close" for _, path, _ in sunshine.requests) == 2
+    assert sum(path == "/api/apps/close" for _, path, _ in sunshine.requests) == prior_closes + 2
     assert request(port, confirmed_end, auth, body={}) == (200, {"ok": True, "state": "free"})
-    assert sum(path == "/api/apps/close" for _, path, _ in sunshine.requests) == 2
+    assert sum(path == "/api/apps/close" for _, path, _ in sunshine.requests) == prior_closes + 2
 
     discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
     assert request(port, confirmed_end, auth, body={}, timeout=20) == (200, {"ok": True, "state": "busy"})
@@ -1027,9 +1041,11 @@ def verify_gateway_pairing_rejected(port, auth, gateway, mappings):
     assert status == 303 and parse_qs(urlsplit(headers["Location"]).query)["hostId"] == ["3"]
 
 
-def verify_automatic_mouse(port, auth, sunshine, discovery, directory):
+def verify_automatic_mouse(port, auth, sunshine, discovery, gateway, directory):
     endpoint = f"/api/hosts/{HOST_ID}/automatic-mouse"
     player = "/watch/cursor-state?hostId=1"
+    previous_log = getattr(sunshine, "stream_log", None)
+    previous_game = getattr(discovery, "current_game", None)
     assert request(port, endpoint, body={"enabled": True})[0] == 401
     previous = sunshine.apps[0].copy()
     game = {"name": "Fixture Game", "cmd": "fixture.exe", "detached": ["old.exe"],
@@ -1037,18 +1053,21 @@ def verify_automatic_mouse(port, auth, sunshine, discovery, directory):
     # Saving either entry sorts the list, so the fixture begins out of order.
     sunshine.apps.insert(0, game.copy())
     assert request(port, endpoint, auth, body={"enabled": True}) == (
-        200, {"enabled": True, "mode": None})
+        200, {"enabled": True, "mode": None, "windowless": False, "setup_failed": False})
     saved = directory / "automatic-mouse.json"
     assert saved.stat().st_mode & 0o777 == 0o600
     settings = json.loads(saved.read_text())[HOST_ID]
     commands = sunshine.apps[0]
     assert commands["image-path"] == previous["image-path"]
-    assert commands["prep-cmd"][0]["elevated"] is False
-    assert len(commands["detached"]) == 1
+    bootstrap = commands["prep-cmd"][0]
+    assert bootstrap["elevated"] is False
+    assert bootstrap["do"].startswith("powershell.exe ")
+    assert bootstrap["undo"].endswith('cursor-v2.exe" stop')
+    assert not commands.get("detached")
     assert request(port, endpoint, auth, body={"enabled": True})[0] == 200
-    assert len(sunshine.apps[0]["detached"]) == 1
-    assert sunshine.apps[1]["detached"] == game["detached"] + [settings["start"]]
-    assert sunshine.apps[1]["prep-cmd"][0] == game["prep-cmd"][0]
+    assert sunshine.apps[0]["prep-cmd"] == [bootstrap]
+    assert sunshine.apps[1]["detached"] == game["detached"]
+    assert sunshine.apps[1]["prep-cmd"] == game["prep-cmd"] + [bootstrap]
 
     # Simulate a host configured by an older Hub, where only Desktop has the worker.
     sunshine.apps[1] = game.copy()
@@ -1058,13 +1077,19 @@ def verify_automatic_mouse(port, auth, sunshine, discovery, directory):
     assert sunshine.apps[1] == game
     discovery.stream_state = b"SUNSHINE_SERVER_FREE"
     assert request(port, launch, auth, raw_response=True)[0] == 303
-    assert sunshine.apps[1]["detached"] == game["detached"] + [settings["start"]]
+    assert sunshine.apps[1]["detached"] == game["detached"]
+    assert sunshine.apps[1]["prep-cmd"] == game["prep-cmd"] + [bootstrap]
 
     key = bytes(settings["key"])
     now = int(time.time() * 1000)
 
+    def setup_receipt(attempt, result):
+        body = f"hub-cursor-v2-{attempt}-{result}"
+        signature = hmac.digest(key, body.encode("ascii"), "sha256").hex()
+        return {"type": "file", "name": f"{body}_{signature}.setup"}
+
     def report(mode, timestamp, signing_key=key):
-        body = f"{timestamp}_{mode}"
+        body = f"v2_{timestamp}_{mode}"
         tag = hmac.digest(signing_key, body.encode("ascii"), "sha256").hex()
         sunshine.cursor_reports = [{"type": "file", "name": f"{body}_{tag}.state"}]
 
@@ -1077,18 +1102,242 @@ def verify_automatic_mouse(port, auth, sunshine, discovery, directory):
     assert request(port, player, auth)[1]["sample_at"] == now + 1
     sunshine.cursor_browse_failed = True
     wait_for(lambda: request(port, player, auth)[1] == {
-        "enabled": True, "mode": "desktop", "sample_at": now + 1, "checked_before_request_ms": None})
+        "enabled": True, "mode": "desktop", "sample_at": now + 1, "probe_version": "hub-cursor-v2",
+        "checked_before_request_ms": None, "windowless": False, "setup_failed": False})
     sunshine.cursor_browse_failed = False
     wait_for(lambda: request(port, player, auth)[1]["checked_before_request_ms"] is not None)
     report("game", now)
     time.sleep(.15)
     assert request(port, player, auth)[1] == {
-        "enabled": True, "mode": "desktop", "sample_at": now + 1, "checked_before_request_ms": None}
+        "enabled": True, "mode": "desktop", "sample_at": now + 1, "probe_version": "hub-cursor-v2",
+        "checked_before_request_ms": None, "windowless": False, "setup_failed": False}
+
+    sunshine.cursor_reports = [setup_receipt(0, "failed")]
+    assert request(port, endpoint, auth)[1]["setup_failed"]
+    wait_for(lambda: request(port, player, auth)[1]["setup_failed"])
+    assert request(port, launch, auth, raw_response=True)[0] == 303
+    assert not sunshine.apps[0]["prep-cmd"]
+    assert sunshine.apps[1]["prep-cmd"] == game["prep-cmd"]
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    retry = {"enabled": True, "retry": True}
+    assert request(port, endpoint, auth, body=retry)[0] == 409
+    discovery.stream_state = b"SUNSHINE_SERVER_FREE"
+    assert request(port, endpoint, auth, body=retry) == (
+        200, {"enabled": True, "mode": None, "windowless": False, "setup_failed": False})
+    bootstrap_retry = sunshine.apps[0]["prep-cmd"][0]
+    assert bootstrap_retry["do"] != bootstrap["do"] and bootstrap_retry["undo"] == bootstrap["undo"]
+    assert not request(port, endpoint, auth)[1]["setup_failed"]
+
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    sunshine.cursor_reports.append(setup_receipt(1, "ready"))
+    wait_for(lambda: request(port, player, auth)[1]["windowless"])
+    assert request(port, launch, auth, raw_response=True)[0] == 303
+    assert not json.loads(saved.read_text())[HOST_ID].get("windowless")
+    assert sunshine.apps[0]["prep-cmd"] == [bootstrap_retry]
+    discovery.stream_state = b"SUNSHINE_SERVER_FREE"
+    assert request(port, launch, auth, raw_response=True)[0] == 303
+    assert json.loads(saved.read_text())[HOST_ID]["windowless"]
+    windowless = sunshine.apps[0]["prep-cmd"][0]
+    assert windowless["do"] == ""
+    detached = sunshine.apps[0]["detached"][:]
+    assert len(detached) == 1 and detached[0].endswith('cursor-v2.exe" start')
+    assert windowless["undo"] == bootstrap["undo"]
+    assert sunshine.apps[1]["prep-cmd"] == game["prep-cmd"] + [windowless]
+    assert sunshine.apps[1]["detached"] == game["detached"] + detached
+
+    # A fresh transport can recover an abandoned plain Desktop before Sunshine
+    # decides to resume it. Incomplete activity or a live worker preserves it.
+    def offer(app=None):
+        origin = {"Origin": f"http://127.0.0.1:{port}"}
+        launch_path = f"/watch/desktop/{HOST_ID}" + (f"?app={app}" if app is not None else "")
+        status, headers, _ = request(port, launch_path, auth, raw_response=True)
+        assert status == 303
+        status, body = request(port, headers["Location"], auth)
+        assert status == 200
+        page = re.search(rb'data-stream-page="([0-9a-f]{32})"', body)[1].decode()
+        assert request(port, f"/watch/api/host/stream/webrtc?hubPage={page}", auth,
+                       body={"sdp": "fixture"}, headers=origin, raw_response=True)[0] == 409
+        assert request(port, "/api/stream-pages/leave", auth,
+                       body={"page": page, "connected": False}, headers=origin)[0] == 200
+
+    def closed():
+        return sum(path == "/api/apps/close" for _, path, _ in sunshine.requests)
+
+    initial = closed()
+    prep = sunshine.stream_config.pop("global_prep_cmd")
+    sunshine.on_close_app = lambda: setattr(discovery, "stream_state", b"SUNSHINE_SERVER_FREE")
+    gateway.inspect_rtc_offer = lambda: None
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    discovery.current_game = 123
+    connected_log = (
+        b"[2026-01-01 13:00:00.000]: Info: Executing [Desktop]\n"
+        b"[2026-01-01 13:00:01.000]: Info: New streaming session started [active sessions: 1]\n"
+        b"[2026-01-01 13:00:02.000]: Info: CLIENT CONNECTED\n"
+    )
+    sunshine.stream_log = connected_log
+    sunshine.cursor_reports = []
+    offer()
+    assert closed() == initial
+    sunshine.stream_log += b"[2026-01-01 13:00:03.000]: Info: CLIENT DISCONNECTED\n"
+    discovery.current_game = 456
+    offer(456)
+    assert closed() == initial
+    discovery.current_game = 123
+    report("unknown", int(time.time() * 1000))
+    offer()
+    assert closed() == initial
+    sunshine.cursor_reports = []
+    sunshine.cursor_browse_failed = True
+    offer()
+    assert closed() == initial
+    sunshine.cursor_browse_failed = False
+    sunshine.apps[0].setdefault("detached", []).append("user-desktop-command.exe")
+    offer()
+    assert closed() == initial
+    sunshine.apps[0]["detached"].pop()
+    received_offer = threading.Event()
+
+    def check_recovered():
+        assert discovery.stream_state == b"SUNSHINE_SERVER_FREE"
+        assert sunshine.apps[0]["detached"] == detached
+        assert sunshine.apps[0]["prep-cmd"] == [windowless]
+        report("desktop", int(time.time() * 1000))
+        received_offer.set()
+
+    gateway.inspect_rtc_offer = check_recovered
+    offer()
+    assert received_offer.is_set() and closed() == initial + 1
+    wait_for(lambda: request(port, player, auth)[1]["mode"] == "desktop")
+    del gateway.inspect_rtc_offer
+    del sunshine.on_close_app
+    sunshine.stream_config["global_prep_cmd"] = prep
+
+    sunshine.cursor_binary_present = False
+    assert request(port, endpoint, auth)[1]["setup_failed"]
+    assert request(port, launch, auth, raw_response=True)[0] == 303
+    assert sunshine.apps[0]["prep-cmd"][0]["do"].startswith("powershell.exe ")
+    assert not sunshine.apps[0]["detached"]
+    assert json.loads(saved.read_text())[HOST_ID]["setup_attempt"] == 2
+    del sunshine.cursor_binary_present
+
     assert request(port, endpoint, auth, body={"enabled": False}) == (
-        200, {"enabled": False, "mode": None})
+        200, {"enabled": False, "mode": None, "windowless": False, "setup_failed": False})
     assert not sunshine.apps[0]["detached"] and not sunshine.apps[0]["prep-cmd"]
     assert all(sunshine.apps[0][key] == value for key, value in previous.items())
     assert sunshine.apps.pop() == game
+    del sunshine.cursor_reports
+    del sunshine.cursor_browse_failed
+    if previous_log is None:
+        del sunshine.stream_log
+    else:
+        sunshine.stream_log = previous_log
+    if previous_game is None:
+        del discovery.current_game
+    else:
+        discovery.current_game = previous_game
+
+
+def verify_legacy_cursor_migration(binary, env, port, auth, sunshine, discovery, directory):
+    saved = directory / "automatic-mouse.json"
+    key = bytes(range(32))
+    saved.write_text(json.dumps({HOST_ID: {"key": list(key), "installed": True, "windowless": True}}))
+    saved.chmod(0o600)
+
+    def signed(body, extension):
+        tag = hmac.digest(key, body.encode("ascii"), "sha256").hex()
+        return {"type": "file", "name": f"{body}_{tag}.{extension}"}
+
+    folder = hmac.digest(key, b"hub-cursor-v1-install-directory", "sha256").hex()[:32]
+    old = f'"$(ProgramData)\\SunshineHubCursor-{folder}\\cursor.exe"'
+    undo = {"do": "", "undo": f"{old} stop", "elevated": False}
+    undo_elevated = {**undo, "do": f"{old} start"}
+    custom = {"do": "prepare", "undo": "restore", "elevated": True}
+    sunshine.apps[:] = [
+        {"name": "Desktop", "prep-cmd": [undo], "detached": [f"{old} start"]},
+        {"name": "Fixture Game", "elevated": True, "prep-cmd": [custom, undo_elevated],
+         "detached": ["keep.exe"]},
+    ]
+    sunshine.cursor_legacy_present = True
+    sunshine.cursor_binary_present = True
+    legacy_ready = signed("hub-cursor-v1", "ready")
+    sunshine.cursor_reports = [legacy_ready]
+    sunshine.stream_config["file_apps"] = r"D:\Sunshine Config\apps.json"
+    status_path = f"/api/hosts/{HOST_ID}/automatic-mouse"
+    launch = f"/watch/desktop/{HOST_ID}?app=123"
+    close = f"/api/hosts/{HOST_ID}/manage/session/end?confirm=1"
+    proof = hmac.digest(key, b"hub-cursor-v2-cleanup", "sha256").hex()
+
+    def start():
+        status, headers, _ = request(port, launch, auth, raw_response=True)
+        assert status == 303
+        return headers["Location"]
+
+    def finish_idle():
+        assert request(port, close, auth, body={}) == (200, {"ok": True, "state": "free"})
+
+    def acknowledged():
+        return sunshine.apps[0]["prep-cmd"][0]["undo"].endswith(f" stop {proof}")
+
+    with hub([binary], env, port):
+        assert not request(port, status_path, auth)[1]["windowless"]
+        player_url = start()
+        assert sunshine.apps[0]["detached"] == [f"{old} start"]
+        assert sunshine.apps[0]["prep-cmd"][0] == undo
+        assert sunshine.apps[0]["prep-cmd"][1]["do"].startswith("powershell.exe ")
+        assert sunshine.apps[1]["prep-cmd"] == [custom, undo_elevated]
+        assert json.loads(saved.read_text())[HOST_ID]["cleanup_apps_file"] == sunshine.stream_config["file_apps"]
+
+        player = "/watch/cursor-state?hostId=" + parse_qs(urlsplit(player_url).query)["hostId"][0]
+        discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+        now = int(time.time() * 1000)
+        legacy_sample = signed(f"{now}_desktop", "state")
+        current_sample = signed(f"v2_{now - 1}_game", "state")
+        sunshine.cursor_reports = [legacy_ready, legacy_sample]
+        wait_for(lambda: request(port, player, auth)[1].get("probe_version") == "hub-cursor-v1")
+        sunshine.cursor_reports.append(current_sample)
+        wait_for(lambda: request(port, player, auth)[1].get("probe_version") == "hub-cursor-v2")
+        live = request(port, player, auth)[1]
+        assert (live["sample_at"], live["mode"]) == (now - 1, "game")
+        assert not json.loads(saved.read_text())[HOST_ID]["windowless"]
+        ready = signed("hub-cursor-v2-0-ready", "setup")
+        sunshine.cursor_reports.append(ready)
+        start()
+        assert sunshine.apps[0]["detached"] == [f"{old} start"]
+        discovery.stream_state = b"SUNSHINE_SERVER_FREE"
+
+        sunshine.reject_cursor_app = "Fixture Game"
+        finish_idle()
+        assert sunshine.apps[0]["detached"][0].endswith('cursor-v2.exe" start')
+        assert sunshine.apps[1]["prep-cmd"] == [custom, undo_elevated]
+        assert not json.loads(saved.read_text())[HOST_ID]["windowless"]
+        assert not acknowledged()
+
+        del sunshine.reject_cursor_app
+        sunshine.stream_config["global_prep_cmd"] = json.dumps([{"do": f"{old} start"}])
+        finish_idle()
+        assert json.loads(saved.read_text())[HOST_ID]["windowless"]
+        assert sunshine.apps[0]["detached"][0].endswith('cursor-v2.exe" start')
+        assert sunshine.apps[1]["prep-cmd"][0] == custom
+        assert sunshine.apps[1]["prep-cmd"][1]["do"].endswith('cursor-v2.exe" start')
+        assert sunshine.apps[1]["detached"] == ["keep.exe"]
+        assert not acknowledged()
+
+        del sunshine.stream_config["global_prep_cmd"]
+        status, page_html = request(port, player_url, auth)
+        assert status == 200
+        page = re.search(rb'data-stream-page="([0-9a-f]{32})"', page_html)[1].decode()
+        discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+        discovery.current_game = 123
+        sunshine.on_close_app = lambda: setattr(discovery, "stream_state", b"SUNSHINE_SERVER_FREE")
+        body = {"page": page, "connected": True}
+        assert request(port, "/api/stream-pages/touch", auth, body=body)[0] == 200
+        assert request(port, "/api/stream-pages/leave", auth, body=body)[0] == 200
+        wait_for(acknowledged, wait_seconds=12)
+        assert sunshine.apps[0]["detached"][0].endswith('cursor-v2.exe" start')
+        sunshine.cursor_legacy_present = False
+        sunshine.cursor_reports = [ready]
+        finish_idle()
+        assert "cleanup_apps_file" not in json.loads(saved.read_text())[HOST_ID]
 
 
 def verify_ipv6(binary, directory):
