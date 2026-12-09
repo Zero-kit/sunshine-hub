@@ -1,18 +1,64 @@
+use std::{mem, time::Duration};
+
 use moonlight_common::{
     ServerVersion,
     stream::{
         MoonlightStreamSettings,
         proto::control::packet::{ControlPacketConfig, RawControlPacketType},
+        tokio::MoonlightStream,
         video::{ServerCodecModeSupport, VideoFormats, select_video_format},
     },
 };
+use tokio::time::{Instant, Interval, MissedTickBehavior, interval_at};
 
-use crate::{api::bindings::StreamPermissions, app::AppError};
+use crate::{
+    api::bindings::{RelayStreamStats, StreamPermissions},
+    app::AppError,
+};
 
 pub mod web_socket;
 pub mod webrtc;
 
 const PACKET_SIZE: u32 = 1024;
+
+struct RelayStreamSampler {
+    frames: u32,
+    last_sample: Instant,
+}
+
+impl RelayStreamSampler {
+    fn new() -> (Self, Interval) {
+        let now = Instant::now();
+        let period = Duration::from_secs(1);
+        let mut ticker = interval_at(now + period, period);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        (
+            Self {
+                frames: 0,
+                last_sample: now,
+            },
+            ticker,
+        )
+    }
+
+    fn received_frame(&mut self) {
+        self.frames += 1;
+    }
+
+    fn sample(&mut self, stream: &MoonlightStream) -> RelayStreamStats {
+        let now = Instant::now();
+        let elapsed = now.duration_since(mem::replace(&mut self.last_sample, now));
+        let frames = mem::take(&mut self.frames);
+        let rtt = stream.estimated_rtt().ok();
+        RelayStreamStats {
+            video_fps: f64::from(frames) / elapsed.as_secs_f64().max(0.001),
+            rtt_ms: rtt.as_ref().map(|estimate| estimate.rtt.as_millis() as u32),
+            rtt_variance_ms: rtt.map(|estimate| estimate.rtt_variance.as_millis() as u32),
+            ws_skipped_frames: None,
+            ws_queue_delay_ms: None,
+        }
+    }
+}
 
 fn server_version() -> ServerVersion {
     ServerVersion::new(7, 0, 0, 0)

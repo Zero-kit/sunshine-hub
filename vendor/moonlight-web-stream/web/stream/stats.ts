@@ -1,9 +1,39 @@
+import type { StreamStatsClientboundMessage } from "../api_bindings"
 import { globalObject } from "../util"
 import { Logger } from "./log"
 import { Pipe } from "./pipeline/index"
 import { Transport } from "./transport/index"
 
 export type StatValue = string | number
+const RELAY_STATS_STALE_MS = 3000
+
+export class RelayStats {
+    private values: Record<string, StatValue> = {}
+    private receivedAt = -Infinity
+
+    update(message: StreamStatsClientboundMessage) {
+        const now = performance.now()
+        if ("RelayStream" in message) {
+            const { video_fps, rtt_ms, rtt_variance_ms, ws_skipped_frames, ws_queue_delay_ms } = message.RelayStream
+            this.values = { relayVideoFps: video_fps }
+            if (rtt_ms != null) this.values.hostToRelayRttMs = rtt_ms
+            if (rtt_variance_ms != null) this.values.hostToRelayRttVarianceMs = rtt_variance_ms
+            if (ws_skipped_frames != null) this.values.wsSkippedFrames = ws_skipped_frames
+            if (ws_queue_delay_ms != null) this.values.wsQueueDelayMs = ws_queue_delay_ms
+        } else if ("RelayRtt" in message) {
+            if (this.values.relayVideoFps != null && now - this.receivedAt < RELAY_STATS_STALE_MS) return
+            const { rtt_ms, rtt_variance_ms } = message.RelayRtt
+            this.values = { hostToRelayRttMs: rtt_ms, hostToRelayRttVarianceMs: rtt_variance_ms }
+        } else {
+            return
+        }
+        this.receivedAt = now
+    }
+
+    read(): Record<string, StatValue> {
+        return performance.now() - this.receivedAt < RELAY_STATS_STALE_MS ? { ...this.values } : {}
+    }
+}
 
 export type StreamStatsData = {
     videoPipeline: string | null

@@ -98,61 +98,27 @@ impl VideoStream {
         }
     }
 
-    fn do_idr_request(&mut self) -> Result<(), Error> {
-        // request an idr if needed
-        let timeout = self.wait_until_idr();
+    fn wait_until_idr(&self) -> Duration {
+        let mut timeout = STALL_TIMEOUT.saturating_sub(self.last_now - self.last_frame);
 
-        let mut request_idr = false;
-
-        if timeout.is_zero() {
-            if let Some(last_idr_request) = self.waiting_for_idr_since {
-                if self.last_now - last_idr_request >= IDR_REQUEST_TIMEOUT {
-                    request_idr = true;
-                }
-            } else {
-                request_idr = true;
+        if let Some(current) = self.current_frame {
+            // A later frame starts the wait when no packet of the expected frame arrived.
+            let first_seen = self.frames_first_seen.get(&current).copied().or_else(|| {
+                self.depayloader
+                    .known_frames()
+                    .filter(|index| *index > current)
+                    .filter_map(|index| self.frames_first_seen.get(&index).copied())
+                    .min()
+            });
+            if let Some(first_seen) = first_seen {
+                timeout = timeout
+                    .min(FULL_FRAME_RECEIVE_TIMEOUT.saturating_sub(self.last_now - first_seen));
             }
         }
 
-        if request_idr {
-            self.waiting_for_idr_since = Some(self.last_now);
-
-            info!(time_until_idr = ?timeout, now = ?self.last_now, waiting_for_idr_since = ?self.waiting_for_idr_since, "requesting idr and unsyncing depayloader");
-
-            self.events.push_back(VideoStreamEvent::SignalIdr);
-        }
-
-        Ok(())
-    }
-    fn wait_until_idr(&self) -> Duration {
-        // Default when we're stuck
-        let mut timeout = STALL_TIMEOUT.saturating_sub(self.last_now - self.last_frame);
-
-        let Some(current) = self.current_frame else {
-            return timeout;
-        };
-        let highest = self.depayloader.known_frames().max().unwrap_or(current);
-
-        let frame_known = self.depayloader.is_frame_known(FrameIndex(0));
-
-        let current_frame_first_seen = self.frames_first_seen.get(&current);
-
-        // After which time the frame can be seen as lost based on current time
-        let current_frame_until_dropped =
-            current_frame_first_seen.map(|current_frame_first_seen| {
-                FULL_FRAME_RECEIVE_TIMEOUT.saturating_sub(self.last_now - *current_frame_first_seen)
-            });
-
-        // likely skipped frame
-        if highest > current
-            && let Some(current_frame_dropped) = current_frame_until_dropped
-        {
-            timeout = timeout.min(current_frame_dropped);
-        }
-
-        // incomplete frame
-        if frame_known && let Some(current_frame_until_dropped) = current_frame_until_dropped {
-            timeout = timeout.min(current_frame_until_dropped);
+        if let Some(last_request) = self.waiting_for_idr_since {
+            // Schedule the retry after its cooldown instead of polling an expired deadline.
+            timeout = timeout.max(IDR_REQUEST_TIMEOUT.saturating_sub(self.last_now - last_request));
         }
 
         timeout
@@ -186,6 +152,7 @@ impl VideoStream {
                 for known_frame in known_frames[0..known_frames_len].iter() {
                     if *known_frame < current_frame {
                         self.depayloader.discard_frame(*known_frame);
+                        self.frames_first_seen.remove(known_frame);
                     }
                 }
             }
@@ -223,6 +190,7 @@ impl VideoStream {
             self.last_frame = now;
 
             self.current_frame = Some(FrameIndex(frame_index.0 + 1));
+            self.frames_first_seen.remove(&frame_index);
 
             let frame = self
                 .depayloader
@@ -233,7 +201,11 @@ impl VideoStream {
             return Ok(());
         }
 
-        self.do_idr_request()?;
+        if self.wait_until_idr().is_zero() {
+            self.waiting_for_idr_since = Some(now);
+            info!(%now, "requesting idr and unsyncing depayloader");
+            self.events.push_back(VideoStreamEvent::SignalIdr);
+        }
 
         Ok(())
     }
@@ -317,5 +289,139 @@ impl UdpStream for VideoStream {
     fn recv_buffer_hint(&self) -> Option<usize> {
         // See https://github.com/moonlight-stream/moonlight-common-c/blob/435bc6a5a4852c90cfb037de1378c0334ed36d8e/src/VideoStream.c#L331-L333
         Some(VIDEO_RECV_BUFFERED_PACKETS * self.depayloader.packet_size())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        packet::video_header_size,
+        payloader::{VideoPayloader, VideoPayloaderConfig},
+        *,
+    };
+    use crate::{
+        ServerVersion, crypto::disabled::DisabledCryptoBackend, stream::video::VideoFormat,
+    };
+    use std::sync::Arc;
+
+    fn video_stream() -> (VideoStream, VideoPayloader) {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 47998));
+        let server_version = ServerVersion::new(7, 1, 431, -1);
+        let packet_size = 10 + video_header_size(false);
+        let stream = VideoStream::new(
+            Instant::ZERO,
+            VideoStreamConfig {
+                addr,
+                queue: VideoDepayloaderConfig {
+                    packet_size,
+                    format: VideoFormat::Av1Main8,
+                    server_version,
+                    encryption: None,
+                },
+                fps: 60,
+                sunshine_ping: None,
+            },
+            Arc::new(DisabledCryptoBackend),
+        );
+        let payloader = VideoPayloader::new_unencrypted(VideoPayloaderConfig {
+            server_version,
+            packet_size,
+            fec: None,
+            max_data_shards_per_block: 100,
+            encryption: None,
+        });
+        (stream, payloader)
+    }
+
+    fn receive_frame(stream: &mut VideoStream, payloader: &mut VideoPayloader, now: Instant) {
+        while let Some(data) = payloader.poll_packet() {
+            stream
+                .handle_receive(
+                    now,
+                    Receive {
+                        source: stream.addr,
+                        data: &data,
+                    },
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_missing_frame_starts_the_short_timeout_when_a_later_frame_arrives() {
+        let (mut stream, mut payloader) = video_stream();
+        let data = [7; 32];
+        payloader
+            .push_frame(0, None, ServerFrameType::Idr, &data)
+            .unwrap();
+        receive_frame(&mut stream, &mut payloader, Instant::ZERO);
+        assert!(matches!(
+            stream.poll_event(),
+            Some(VideoStreamEvent::OnFrame(_))
+        ));
+
+        payloader
+            .push_frame(1500, None, ServerFrameType::PFrame, &data)
+            .unwrap();
+        while payloader.poll_packet().is_some() {}
+        payloader
+            .push_frame(3000, None, ServerFrameType::PFrame, &data)
+            .unwrap();
+        let received_at = Instant::ZERO + Duration::from_millis(33);
+        receive_frame(&mut stream, &mut payloader, received_at);
+        assert_eq!(stream.wait_until_idr(), FULL_FRAME_RECEIVE_TIMEOUT);
+
+        stream
+            .handle_timeout(received_at + FULL_FRAME_RECEIVE_TIMEOUT)
+            .unwrap();
+        assert!(matches!(
+            stream.poll_event(),
+            Some(VideoStreamEvent::SignalIdr)
+        ));
+        assert_eq!(stream.wait_until_idr(), IDR_REQUEST_TIMEOUT);
+
+        payloader
+            .push_frame(4500, None, ServerFrameType::Idr, &data)
+            .unwrap();
+        receive_frame(
+            &mut stream,
+            &mut payloader,
+            received_at + Duration::from_millis(120),
+        );
+        assert!(matches!(
+            stream.poll_event(),
+            Some(VideoStreamEvent::OnFrame(_))
+        ));
+        assert_eq!(stream.wait_until_idr(), STALL_TIMEOUT);
+    }
+
+    #[test]
+    fn an_incomplete_expected_frame_starts_the_short_timeout_without_a_later_frame() {
+        let (mut stream, mut payloader) = video_stream();
+        let data = [7; 32];
+        payloader
+            .push_frame(0, None, ServerFrameType::Idr, &data)
+            .unwrap();
+        receive_frame(&mut stream, &mut payloader, Instant::ZERO);
+        assert!(matches!(
+            stream.poll_event(),
+            Some(VideoStreamEvent::OnFrame(_))
+        ));
+
+        payloader
+            .push_frame(1500, None, ServerFrameType::PFrame, &data)
+            .unwrap();
+        let packet = payloader.poll_packet().unwrap();
+        let received_at = Instant::ZERO + Duration::from_millis(16);
+        stream
+            .handle_receive(
+                received_at,
+                Receive {
+                    source: stream.addr,
+                    data: &packet,
+                },
+            )
+            .unwrap();
+        assert_eq!(stream.wait_until_idr(), FULL_FRAME_RECEIVE_TIMEOUT);
     }
 }

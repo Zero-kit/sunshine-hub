@@ -423,6 +423,21 @@ pub enum StreamStatsServerboundMessage {
 pub enum StreamStatsClientboundMessage {
     Pong(u32),
     RelayRtt { rtt_ms: u32, rtt_variance_ms: u32 },
+    RelayStream(RelayStreamStats),
+}
+
+#[derive(Serialize, Deserialize, Debug, TS)]
+#[ts(export, export_to = EXPORT_PATH)]
+pub struct RelayStreamStats {
+    pub video_fps: f64,
+    pub rtt_ms: Option<u32>,
+    pub rtt_variance_ms: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ws_skipped_frames: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ws_queue_delay_ms: Option<u32>,
 }
 
 ts_consts!(

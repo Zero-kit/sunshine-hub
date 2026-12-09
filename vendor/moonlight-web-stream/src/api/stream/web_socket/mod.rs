@@ -6,7 +6,7 @@ use crate::api::{
         WebSocketClientboundMessage, WebSocketServerboundMessage, WebSocketStreamResponse,
     },
     stream::{
-        PACKET_SIZE, apply_role_restrictions, ensure_video_format,
+        PACKET_SIZE, RelayStreamSampler, apply_role_restrictions, ensure_video_format,
         web_socket::delay_controller::{DelayController, DelayState},
     },
 };
@@ -197,7 +197,9 @@ async fn handle_ws(
     let gfe_version = host.gfe_version().await?;
     let server_codec_mode_support = host.server_codec_mode_support().await?;
     // The WebSocket browser decoder path supports AVC and HEVC.
-    settings.supported_video_formats.remove(VideoFormats::MASK_AV1);
+    settings
+        .supported_video_formats
+        .remove(VideoFormats::MASK_AV1);
     ensure_video_format(server_codec_mode_support, &settings)?;
     settings.adjust_for_server(server_version, &gfe_version, server_codec_mode_support)?;
 
@@ -292,13 +294,14 @@ async fn ws_loop(
     mut stream: MoonlightStream,
     control_config: ControlPacketConfig,
 ) -> Result<(), AppError> {
-    let mut relay_stats_ticker = pin!(interval(Duration::from_secs(1)));
+    let (mut relay_stats, mut relay_stats_ticker) = RelayStreamSampler::new();
 
     let mut ping_ticker = pin!(interval(Duration::from_millis(100)));
     let mut delay_controller = DelayController::default();
 
     let mut dropping_video = false; // dropping by default to get rtt
     let mut dropping_video_since: Option<Instant> = None;
+    let mut skipped_frames = 0;
     let mut last_idr_request = Instant::now();
     let mut resumed_at = Instant::now();
     let mut ws_stopped = false;
@@ -341,6 +344,7 @@ async fn ws_loop(
                         }
                     }
                     MoonlightStreamEvent::Video(VideoStreamEvent::OnFrame(frame)) => {
+                        relay_stats.received_frame();
                         if ws_stopped {
                             continue;
                         }
@@ -377,6 +381,7 @@ async fn ws_loop(
                                         warn!(error = %err, "failed to request idr");
                                     }
                                 }
+                                skipped_frames += 1;
                                 continue;
                             }
                         } else if match delay_controller.delay_state(now) {
@@ -388,10 +393,12 @@ async fn ws_loop(
 
                             dropping_video_since = Some(now);
                             dropping_video = true;
+                            skipped_frames += 1;
                             continue;
                         }
 
                         if dropping_video {
+                            skipped_frames += 1;
                             continue;
                         }
 
@@ -441,21 +448,23 @@ async fn ws_loop(
                 }
             }
             // relay stats
-            _ = relay_stats_ticker.tick() => {
-                let rtt = match stream.estimated_rtt() {
-                    Ok(value) => value,
-                    Err(err) => {
-                        warn!(error = %err, "failed to send rtt to client");
-                        break;
-                    }
-                };
-
+            _ = relay_stats_ticker.tick(), if !ws_stopped => {
+                let mut sample = relay_stats.sample(&stream);
+                sample.ws_skipped_frames = Some(std::mem::take(&mut skipped_frames));
+                sample.ws_queue_delay_ms = delay_controller.measured_queue_delay(Instant::now())
+                    .map(|delay| delay.as_millis() as u32);
+                if let (Some(rtt_ms), Some(rtt_variance_ms)) = (sample.rtt_ms, sample.rtt_variance_ms) {
+                    send_ws_message(
+                        &mut ws_sender,
+                        WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayRtt {
+                            rtt_ms,
+                            rtt_variance_ms,
+                        }),
+                    );
+                }
                 send_ws_message(
                     &mut ws_sender,
-                    WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayRtt {
-                        rtt_ms: rtt.rtt.as_millis() as u32,
-                        rtt_variance_ms: rtt.rtt_variance.as_millis() as u32,
-                    })
+                    WebSocketClientboundMessage::Stats(StreamStatsClientboundMessage::RelayStream(sample)),
                 );
             }
             // Handle incoming ws requests

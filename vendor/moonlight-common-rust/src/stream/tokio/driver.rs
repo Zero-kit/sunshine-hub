@@ -12,7 +12,6 @@ use tokio::{
     net::UdpSocket,
     time::{Instant, Sleep, sleep_until},
 };
-use tracing::warn;
 
 use crate::{
     error::Error,
@@ -94,10 +93,9 @@ where
         let mut loops = 0;
 
         loop {
-            if loops > MAX_LOOP {
-                warn!(
-                    "tokio driver looped more than {MAX_LOOP} times. This hints at a performance issue or a bug!"
-                );
+            if loops >= MAX_LOOP {
+                // The socket can remain readable without generating another wakeup.
+                cx.waker().wake_by_ref();
                 break;
             }
             loops += 1;

@@ -61,6 +61,7 @@ export class MediaSourceDecoder implements DataVideoRenderer {
     private videoSize: [number, number] | null = null
     private frameDuration = 0
     private sequenceNumber: number = -1
+    private nextFrameTime = 0
 
     private sourceBuffer: SourceBuffer | null = null
 
@@ -92,7 +93,7 @@ export class MediaSourceDecoder implements DataVideoRenderer {
         this.base.setUrl(this.url)
 
         this.videoSize = [setup.width, setup.height]
-        this.frameDuration = 1_000_000 / setup.fps
+        this.frameDuration = Math.round(1_000_000 / setup.fps)
 
         await this.onReadyPromise
 
@@ -193,53 +194,29 @@ export class MediaSourceDecoder implements DataVideoRenderer {
             }
             const [width, height] = this.videoSize
 
-            // Sequence number should start at 1
-            this.sequenceNumber = 1
+            this.sequenceNumber = 0
 
             const initSegment = new ByteBuffer(2000, false)
             putVideoInitSegment(initSegment, 1_000_000, 1, width, height, configure.description)
             initSegment.flip()
             this.buffers.push(initSegment.getRemainingBuffer())
 
-            const idrSegment = new ByteBuffer(400 + unit.data.byteLength, false)
-            putVideoFrameSegment(
-                idrSegment,
-                1,
-                this.sequenceNumber,
-                0,
-                this.frameDuration,
-                true,
-                chunk
-            )
-            idrSegment.flip()
-            this.buffers.push(idrSegment.getRemainingBuffer())
+        }
 
+        if (isKeyframe) {
             this.needIdr = false
             this.waitForIdrUpdateEnd = true
             this.droppedFrames = 0
-        } else {
-            if (isKeyframe) {
-                this.needIdr = false
-                this.waitForIdrUpdateEnd = true
-                this.droppedFrames = 0
-            }
-
-            this.sequenceNumber += 1
-            const segment = new ByteBuffer(400 + unit.data.byteLength, false)
-            putVideoFrameSegment(
-                segment,
-                1,
-                this.sequenceNumber,
-                (this.sequenceNumber - 1) * this.frameDuration,
-                this.frameDuration,
-                isKeyframe,
-                chunk
-            )
-            segment.flip()
-            this.buffers.push(segment.getRemainingBuffer())
-
-            console.debug("pushed video frame segment")
         }
+
+        // Capture can run below the requested FPS. Keep the MP4 timeline continuous at the source cadence.
+        const frameDuration = this.sequenceNumber > 0 && unit.durationMicroseconds > 0 ? unit.durationMicroseconds : this.frameDuration
+        this.sequenceNumber += 1
+        const segment = new ByteBuffer(400 + unit.data.byteLength, false)
+        putVideoFrameSegment(segment, 1, this.sequenceNumber, this.nextFrameTime, frameDuration, isKeyframe, chunk)
+        this.nextFrameTime += frameDuration
+        segment.flip()
+        this.buffers.push(segment.getRemainingBuffer())
         this.tryAppendDecodeUnit()
     }
 
@@ -363,7 +340,7 @@ export class MediaSourceDecoder implements DataVideoRenderer {
     }
 
     private getCurrentTimeSeconds(): number {
-        return (this.sequenceNumber * this.frameDuration) / 1_000_000
+        return this.nextFrameTime / 1_000_000
     }
 }
 

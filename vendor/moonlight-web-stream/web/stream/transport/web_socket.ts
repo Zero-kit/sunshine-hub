@@ -5,9 +5,12 @@ import { globalObject } from "../../util"
 import { Logger } from "../log"
 import { buildPipeline, getPipe, OutputPipeStatic, Pipe, Pipeline, pipelineInputType, pipelineToString } from "../pipeline"
 import { DataPipe } from "../pipeline/pipes"
-import { StatValue } from "../stats"
+import { RelayStats, StatValue } from "../stats"
 import { createSupportedVideoFormatsBits, getSelectedVideoCodec } from "../video"
 import { generateControlPacketConfig, IControlStream, Transport, TransportAudioType, TransportConnectData, TransportOptions, TransportShutdown, TransportVideoType } from "./index"
+
+const RTT_SAMPLE_INTERVAL_MS = 1000
+const RTT_SAMPLE_MAX_AGE_MS = 3000
 
 export class WebSocketTransport implements Transport {
     readonly implementationName: string = "web_socket"
@@ -22,9 +25,6 @@ export class WebSocketTransport implements Transport {
 
     private onOpen: Promise<void>
     private wasConnected: boolean = false
-
-    private internalOnConnect: () => void = () => { }
-    private onConnected: Promise<void> = new Promise(resolve => this.internalOnConnect = resolve)
 
     private connectData: TransportConnectData | null = null
 
@@ -94,8 +94,6 @@ export class WebSocketTransport implements Transport {
                     appName: response.app_name ?? "Unknown",
                 }
 
-                this.internalOnConnect()
-
                 if (this.onconnect) {
                     this.onconnect(this.connectData)
                 }
@@ -103,12 +101,8 @@ export class WebSocketTransport implements Transport {
                 if ("Pong" in message.Stats) {
                     const pongId = message.Stats.Pong
                     this.onPongReceive(pongId)
-                } else if ("RelayRtt" in message.Stats) {
-                    const relayRtt = message.Stats.RelayRtt
-                    this.relayStats = {
-                        rttMs: relayRtt.rtt_ms,
-                        rttVarianceMs: relayRtt.rtt_variance_ms
-                    }
+                } else {
+                    this.relayStats.update(message.Stats)
                 }
             }
         } else if (data instanceof ArrayBuffer) {
@@ -118,8 +112,14 @@ export class WebSocketTransport implements Transport {
             if (channel == WebSocketChannel.CONTROL) {
                 this.controlStream.onRawPacket(view.subarray(1))
             } else if (channel == WebSocketChannel.VIDEO) {
-                this.videoPipeline?.submitData(view.subarray(1))
-                if (this.videoPipeline && "pollRequestIdr" in this.videoPipeline && typeof this.videoPipeline.pollRequestIdr == "function" && this.videoPipeline.pollRequestIdr()) {
+                const pipeline = this.videoPipeline
+                if (!pipeline || this.videoStartState === "initializing") return
+                if (this.videoStartState === "waitingKeyframe") {
+                    if (view[1] !== 1) return
+                    this.videoStartState = "playing"
+                }
+                pipeline.submitData(view.subarray(1))
+                if ("pollRequestIdr" in pipeline && typeof pipeline.pollRequestIdr == "function" && pipeline.pollRequestIdr()) {
                     this.logger?.debug("requesting idr")
 
                     this.controlStream.sendRaw(new ControlPacket.RequestIdr())
@@ -161,6 +161,7 @@ export class WebSocketTransport implements Transport {
     }
 
     private videoPipeline: DataPipe | null = null
+    private videoStartState: "initializing" | "waitingKeyframe" | "playing" = "initializing"
 
     async connectVideoPipeline(pipeline: Pipeline): Promise<Pipe> {
         if (!this.connectData) {
@@ -173,8 +174,15 @@ export class WebSocketTransport implements Transport {
             throw "error"
         }
 
+        this.videoStartState = "initializing"
         this.videoPipeline = await buildPipeline(pipeline, this.logger) as DataPipe
         return this.videoPipeline
+    }
+
+    onVideoPipelineReady() {
+        if (this.ws.readyState !== WebSocket.OPEN) return
+        this.videoStartState = "waitingKeyframe"
+        this.controlStream.sendRaw(new ControlPacket.RequestIdr())
     }
 
     private audioPipeline: DataPipe | null = null
@@ -199,63 +207,48 @@ export class WebSocketTransport implements Transport {
         return null
     }
 
-    private relayStats: { rttMs: number, rttVarianceMs: number } | null = null
+    private relayStats = new RelayStats()
+    private nextPingId = 0
+    private lastPingSentAt = -Infinity
+    private pendingPing: { id: number, sentAt: number } | null = null
+    private lastRtt: { ms: number, receivedAt: number } | null = null
+
     async getStats(): Promise<Record<string, StatValue>> {
-        const out: Record<string, StatValue> = {}
+        const out = this.relayStats.read()
 
         if (this.connectData) {
             out.codec = this.connectData.videoSetup.codec
             out.resolution = `Width: ${this.connectData.videoSetup.width}, Height: ${this.connectData.videoSetup.height}, Fps: ${this.connectData.videoSetup.fps}`
         }
 
-        if (this.relayStats) {
-            out.hostToRelayRttMs = this.relayStats.rttMs
-            out.hostToRelayRttVarianceMs = this.relayStats.rttVarianceMs
+        const now = performance.now()
+        this.sampleRtt(now)
+        if (this.lastRtt && now - this.lastRtt.receivedAt < RTT_SAMPLE_MAX_AGE_MS) {
+            out.relayToClientRttMs = this.lastRtt.ms
         }
-        out.relayToClientRttMs = await this.doPing()
 
         return out
     }
 
-    // Do ping pong to get rtt
-    private onPongPromise: Promise<number> | null = null
-    private pongReceiveResolve: (() => void) | null = null
+    private onPongReceive(id: number) {
+        const ping = this.pendingPing
+        if (ping?.id !== id) return
 
-    private onPongReceive(_id: number) {
-        if (this.pongReceiveResolve) {
-            this.pongReceiveResolve()
-        }
+        const receivedAt = performance.now()
+        this.lastRtt = { ms: receivedAt - ping.sentAt, receivedAt }
+        this.pendingPing = null
     }
-    private async doPing(): Promise<number> {
-        // Make sure that the socket is open and we're connected
-        await this.onConnected
 
-        // Check if we've already send a ping
-        if (this.onPongPromise) {
-            return await this.onPongPromise
-        }
+    private sampleRtt(now: number) {
+        if (!this.wasConnected || this.ws.readyState !== WebSocket.OPEN ||
+            now - this.lastPingSentAt < RTT_SAMPLE_INTERVAL_MS) return
 
-        // Setup pong receive
-        this.onPongPromise = new Promise<number>(resolve => {
-            const start = performance.now()
-
-            this.pongReceiveResolve = () => {
-                this.pongReceiveResolve = null
-                this.onPongPromise = null
-
-                const diff = performance.now() - start
-                resolve(diff)
-            }
-        })
-
-        // Send Ping
-        this.sendMessage({
-            Stats: {
-                Ping: Math.floor(Math.random() * 1000)
-            }
-        })
-
-        return await this.onPongPromise
+        // A delayed Pong should never hold up receive and playback statistics.
+        const id = this.nextPingId
+        this.nextPingId = (id + 1) >>> 0
+        this.sendMessage({ Stats: { Ping: id } })
+        this.pendingPing = { id, sentAt: now }
+        this.lastPingSentAt = now
     }
 
     private dispatchedClosed: boolean = false

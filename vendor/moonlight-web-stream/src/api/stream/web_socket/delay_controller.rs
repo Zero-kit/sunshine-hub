@@ -110,6 +110,10 @@ impl DelayController {
             .saturating_sub(base)
     }
 
+    pub fn measured_queue_delay(&self, now: Instant) -> Option<Duration> {
+        (!self.rtts.is_empty()).then(|| self.queue_delay(now))
+    }
+
     /// The client stopped answering pings: the oldest unanswered ping is well past the latest round trip.
     pub fn is_stalled(&self, now: Instant) -> bool {
         self.oldest_unanswered(now) > self.latest_rtt() + CONGESTED_THRESHOLD
@@ -154,14 +158,20 @@ mod tests {
     fn queue_delay_is_relative_to_lowest_rtt() {
         let mut controller = DelayController::default();
         let start = Instant::now();
+        assert_eq!(controller.measured_queue_delay(start), None);
 
         // A high but steady latency link is not congested.
         let now = sample(&mut controller, start, 220);
         assert!(matches!(controller.delay_state(now), DelayState::Normal));
+        assert_eq!(controller.measured_queue_delay(now), Some(Duration::ZERO));
 
         // A round trip 300ms above the base is.
         let now = sample(&mut controller, now, 520);
         assert!(matches!(controller.delay_state(now), DelayState::Congested));
+        assert_eq!(
+            controller.measured_queue_delay(now),
+            Some(Duration::from_millis(300))
+        );
 
         // After a rebase the latest round trip is the new base.
         controller.rebase();

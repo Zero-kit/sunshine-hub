@@ -12,6 +12,7 @@ use moonlight_common::stream::{
     },
     tokio::{MoonlightStream, MoonlightStreamEvent},
 };
+use rtc::data_channel::RTCDataChannelState;
 use tokio::{select, sync::mpsc};
 use tracing::{debug, info, warn};
 use webrtc::{
@@ -21,6 +22,8 @@ use webrtc::{
 };
 
 use crate::{
+    api::bindings::StreamStatsClientboundMessage,
+    api::stream::RelayStreamSampler,
     api::stream::webrtc::{
         WebRtcHandler,
         audio::AudioChannel,
@@ -49,6 +52,8 @@ pub async fn webrtc_loop(
 
     let mut moonlight_disconnected = false;
     let mut peer_was_disconnected = true;
+    let (mut relay_stats, mut relay_stats_ticker) = RelayStreamSampler::new();
+    let mut stats_sender = None;
     loop {
         if !stream.is_alive() {
             info!("stopping stream because the moonlight stream is dead");
@@ -82,8 +87,27 @@ pub async fn webrtc_loop(
                 let label = data_channel.label().await?;
                 debug!(data_channel = ?label, "got data channel");
 
-                if control_channel.try_add_channel(&label, &data_channel) {
+                if label == "moonlight.stats" {
+                    let (sender, mut samples) = mpsc::channel(1);
+                    stats_sender = Some(sender);
+                    tokio::spawn(async move {
+                        while let Some(sample) = samples.recv().await {
+                            if matches!(data_channel.ready_state().await, Ok(RTCDataChannelState::Open))
+                                && let Ok(message) = serde_json::to_string(&StreamStatsClientboundMessage::RelayStream(sample))
+                                && let Err(err) = data_channel.send_text(&message).await
+                            {
+                                debug!(error = %err, "failed to send WebRTC stream statistics");
+                            }
+                        }
+                    });
+                } else if control_channel.try_add_channel(&label, &data_channel) {
                     continue;
+                }
+            }
+            _ = relay_stats_ticker.tick() => {
+                let sample = relay_stats.sample(&stream);
+                if let Some(sender) = &stats_sender {
+                    let _ = sender.try_send(sample);
                 }
             }
             Some(track) = async { if on_track.is_closed() { pending().await } else { on_track.recv().await } } => {
@@ -115,6 +139,7 @@ pub async fn webrtc_loop(
                         }
                     }
                     MoonlightStreamEvent::Video(VideoStreamEvent::OnFrame(frame)) => {
+                        relay_stats.received_frame();
                         if !matches!(peer_state, RTCPeerConnectionState::Connected) {
                             continue;
                         }

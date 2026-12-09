@@ -56,6 +56,7 @@ export interface Transport {
 
     // -- Only allowed after onconnect was called
     connectVideoPipeline(pipeline: Pipeline): Promise<Pipe>
+    onVideoPipelineReady?(): void
     connectAudioPipeline(pipeline: Pipeline): Promise<Pipe>
     /// only callable if microphoneType is not null
     connectMicrophonePipeline(pipeline: Pipeline): Promise<Pipe | null>

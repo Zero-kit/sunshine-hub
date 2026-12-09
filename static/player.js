@@ -78,6 +78,7 @@ const automaticCursor = automaticCursorState();
 const networkPreference = { enabled: false, position: "right" };
 const sampler = networkSampler({
   getStream: () => streamReady ? window.app?.getStream() : null,
+  getVideo: () => streamRoot.querySelector("video.video-stream"),
   paint: paintNetworkStats,
 });
 

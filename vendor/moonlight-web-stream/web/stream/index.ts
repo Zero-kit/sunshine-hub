@@ -448,7 +448,8 @@ export class Stream implements Component {
             this.videoRenderer.cleanup()
             this.videoRenderer = null
         }
-        if (!this.transport) {
+        const transport = this.transport
+        if (!transport) {
             this.debugLog("Failed to setup video without transport")
             return false
         }
@@ -469,10 +470,12 @@ export class Stream implements Component {
         }
         this.logger.debug(`Trying to build video pipeline ${pipelineToString(pipeline)}`)
 
-        this.videoRenderer = await this.transport.connectVideoPipeline(pipeline) as VideoRenderer
+        const renderer = await transport.connectVideoPipeline(pipeline) as VideoRenderer
+        this.videoRenderer = renderer
 
-        this.videoRenderer.mount(this.divElement)
-        await this.videoRenderer.setup(videoSetup)
+        renderer.mount(this.divElement)
+        await renderer.setup(videoSetup)
+        if (this.transport === transport && this.videoRenderer === renderer) transport.onVideoPipelineReady?.()
 
         return true
     }

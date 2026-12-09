@@ -30,6 +30,7 @@ struct TestStream {
     events: VecDeque<TestEvent>,
     timeout: Option<SansInstant>,
     errors: Vec<Error>,
+    packets_until_event: usize,
 }
 impl UdpStream for TestStream {
     type Event = TestEvent;
@@ -46,6 +47,10 @@ impl UdpStream for TestStream {
     }
 
     fn handle_receive(&mut self, now: SansInstant, receive: Receive) -> Result<(), Error> {
+        self.packets_until_event = self.packets_until_event.saturating_sub(1);
+        if self.packets_until_event != 0 {
+            return Ok(());
+        }
         self.events.push_back(TestEvent::Receive {
             now,
             addr: receive.source,
@@ -64,6 +69,29 @@ impl UdpStream for TestStream {
             return Err(error);
         }
         Ok(())
+    }
+}
+
+#[tokio::test]
+async fn receives_a_frame_spanning_more_than_one_poll() {
+    let packet_count = 64;
+    let stream = TestStream {
+        packets_until_event: packet_count,
+        ..Default::default()
+    };
+    let mut driver = StreamDriver::new(Instant::now(), stream).await.unwrap();
+    let address = SocketAddr::from(([127, 0, 0, 1], driver.socket.local_addr().unwrap().port()));
+    let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+    for _ in 0..packet_count {
+        sender.send_to(&[1], address).await.unwrap();
+    }
+    driver.socket.readable().await.unwrap();
+
+    select! {
+        biased;
+        _ = sleep(Duration::from_millis(200)) => panic!("the queued packets stalled"),
+        event = driver.drive() => assert!(matches!(event, Ok(TestEvent::Receive { .. })), "{event:?}"),
     }
 }
 
@@ -102,7 +130,7 @@ async fn handle_timeout() {
 
 #[tokio::test]
 async fn handle_receive() {
-    let socket = UdpSocket::bind("0.0.0.0:0").await.unwrap();
+    let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
     let base_time = Instant::now();
     let test_data = &[0, 1, 2, 3];
@@ -114,8 +142,7 @@ async fn handle_receive() {
     };
     let mut driver = StreamDriver::new(base_time, stream).await.unwrap();
 
-    let driver_addr = driver.socket.local_addr().unwrap();
-    println!("driver_addr = {driver_addr}");
+    let driver_addr = SocketAddr::from(([127, 0, 0, 1], driver.socket.local_addr().unwrap().port()));
 
     spawn(async move {
         sleep(packet_duration).await;

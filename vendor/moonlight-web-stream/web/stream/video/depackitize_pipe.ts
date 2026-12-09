@@ -23,7 +23,7 @@ export class DepacketizeVideoPipe implements DataPipe {
 
     private base: DataVideoRenderer
 
-    private lastTimestampMicroseconds = 0
+    private lastTimestampMicroseconds: number | null = null
     private buffer = new ByteBuffer(5)
 
     constructor(base: DataVideoRenderer, logger?: Logger) {
@@ -43,10 +43,9 @@ export class DepacketizeVideoPipe implements DataPipe {
         const frameType = this.buffer.getU8()
         const timestamp = this.buffer.getU32()
 
-        // The u32 timestamp wraps (~71 min of microseconds) and resets on
-        // host reconnect; a negative delta makes EncodedVideoChunk throw
-        // (duration must fit unsigned long long). Clamp to zero in that case.
-        const duration = Math.max(0, timestamp - this.lastTimestampMicroseconds)
+        // The u32 timestamp wraps after about 71 minutes. A large backward step indicates a reset.
+        const delta = this.lastTimestampMicroseconds === null ? 0 : (timestamp - this.lastTimestampMicroseconds) >>> 0
+        const duration = delta < 0x80000000 ? delta : 0
         this.base.submitDecodeUnit({
             type: frameType == 0 ? "delta" : "key",
             data: buffer.slice(5),

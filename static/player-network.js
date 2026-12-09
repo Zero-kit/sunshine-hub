@@ -33,7 +33,7 @@ export function receiveVideo(socket, now = () => performance.now()) {
   };
 }
 
-export function networkSampler({ getStream, paint, now = () => performance.now() }) {
+export function networkSampler({ getStream, getVideo = () => null, paint, now = () => performance.now() }) {
   let current;
 
   function stop() {
@@ -63,6 +63,8 @@ export function networkSampler({ getStream, paint, now = () => performance.now()
         stream, transport, socket, peer,
         meter: socket?.binaryType === "arraybuffer" ? receiveVideo(socket, now) : null,
         protocol: socket ? "WebSocket" : "WebRTC",
+        previousVideoStats: null,
+        playback: null,
         pending: null,
       };
     }
@@ -75,9 +77,12 @@ export function networkSampler({ getStream, paint, now = () => performance.now()
     source.pending = time;
     try {
       // The viewer's shared stats cache can retain fields from a previous transport.
-      const stats = await source.transport.getStats();
+      const stats = await source.transport.getStats() ?? {};
       if (source === current && matches(source, getStream())) {
-        paint(networkReadout(stats ?? {}, source.protocol, source.meter?.sample()));
+        const video = source.peer ? webRtcVideoStats(source.previousVideoStats, stats) : {};
+        source.previousVideoStats = stats;
+        const playback = samplePlayback(source, getVideo());
+        paint(networkReadout({ ...stats, ...video, ...playback }, source.protocol, source.meter?.sample()));
       }
     } catch {
       if (source === current) paint(null);
@@ -89,8 +94,49 @@ export function networkSampler({ getStream, paint, now = () => performance.now()
   return { update, stop };
 }
 
+function samplePlayback(source, element) {
+  const previous = source.playback;
+  const quality = element?.getVideoPlaybackQuality?.();
+  source.playback = quality ? { element, quality } : null;
+  if (!quality || previous?.element !== element) return {};
+
+  const elapsed = quality.creationTime - previous.quality.creationTime;
+  const total = quality.totalVideoFrames - previous.quality.totalVideoFrames;
+  const dropped = quality.droppedVideoFrames - previous.quality.droppedVideoFrames;
+  if (!(elapsed > 0 && elapsed <= STATS_STALE_MS) || !(dropped >= 0 && total >= dropped)) return {};
+  return { displayFps: (total - dropped) * 1000 / elapsed, playbackDroppedFps: dropped * 1000 / elapsed };
+}
+
+function webRtcVideoStats(previous, current) {
+  if (!previous || !current.videoSampleId || previous.videoSampleId !== current.videoSampleId) return {};
+  const elapsed = current.videoSampleTimestamp - previous.videoSampleTimestamp;
+  if (!(elapsed > 0 && elapsed <= STATS_STALE_MS)) return {};
+
+  function change(key) {
+    const delta = current[key] - previous[key];
+    return measured(delta) ? delta : undefined;
+  }
+  const framesDecoded = change("framesDecoded");
+  const bufferedFrames = change("jitterBufferEmittedCount");
+  const packetsLost = change("packetsLost");
+  const packets = change("packetsReceived") + packetsLost;
+  return {
+    videoMbps: change("videoBytesReceived") * 8 / elapsed / 1000,
+    receiveFps: change("framesReceived") * 1000 / elapsed,
+    droppedFps: change("framesDropped") * 1000 / elapsed,
+    decodeFps: measured(current.currentFps) ? current.currentFps : framesDecoded * 1000 / elapsed,
+    decodeMs: framesDecoded > 0 ? change("totalDecodeTime") * 1000 / framesDecoded : undefined,
+    bufferMs: bufferedFrames > 0 ? change("jitterBufferDelay") * 1000 / bufferedFrames : undefined,
+    lossPercent: packets > 0 ? 100 * packetsLost / packets : undefined,
+  };
+}
+
 function measured(value) {
   return Number.isFinite(value) && value >= 0;
+}
+
+function fps(value) {
+  return measured(value) ? Math.round(value) + " 帧/秒" : null;
 }
 
 function ms(value) {
@@ -112,14 +158,22 @@ const codecNames = new Map([
 export function networkReadout(stats, protocol, received) {
   const resolution = String(stats.resolution || "").match(/Width: (\d+), Height: (\d+)(?:, Fps: (\d+))?/);
   const targetFps = Number(resolution?.[3]);
-  const bitrate = received?.mbps;
+  const bitrate = received?.mbps ?? stats.videoMbps;
   const metrics = [
+    ["网关接收帧率", fps(stats.relayVideoFps)],
     ["视频接收码率", measured(bitrate) ? bitrate.toFixed(bitrate >= 10 ? 1 : 2) + " Mbps" : null],
-    ["视频接收帧率", measured(received?.fps) ? Math.round(received.fps) + " 帧/秒" : null],
+    ["视频接收帧率", fps(received?.fps ?? stats.receiveFps)],
+    ["浏览器解码帧率", fps(stats.decodeFps ?? stats.currentFps)],
+    ["浏览器播放帧率", fps(stats.displayFps)],
     ["浏览器 ↔ 网关", ms(stats.relayToClientRttMs)],
     ["网关 ↔ Sunshine", ms(stats.hostToRelayRttMs)],
+    ["链路排队估算", ms(stats.wsQueueDelayMs)],
+    ["本次网关跳帧", measured(stats.wsSkippedFrames) ? stats.wsSkippedFrames + " 帧" : null],
+    ["视频丢包率", measured(stats.lossPercent) ? stats.lossPercent.toFixed(1) + "%" : null],
+    ["浏览器丢帧", fps(stats.playbackDroppedFps ?? stats.droppedFps)],
+    ["视频缓冲等待", ms(stats.bufferMs)],
+    ["平均解码耗时", ms(stats.decodeMs)],
   ].filter(([, value]) => value !== null);
-  if (!received && measured(stats.currentFps)) metrics.unshift(["浏览器视频帧率", Math.round(stats.currentFps) + " 帧/秒"]);
 
   const variation = ms(stats.hostToRelayRttVarianceMs);
   const codec = typeof stats.codec === "string" ? stats.codec.toUpperCase() : "";

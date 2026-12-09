@@ -1,5 +1,5 @@
 import { Api, fetchApi, WebRTCAnswer } from "../../api"
-import { StreamKeys } from "../../api_bindings"
+import { StreamKeys, StreamStatsClientboundMessage } from "../../api_bindings"
 import { ActiveGamepads, ClientInputEvent, ClientInputEvent_Tags, ControlPacket, ControlPacketConfig, controlPacketDeserialize, controlPacketSerialize, KeyAction, keyStatesCanStore, keyStatesEmpty, keyStatesSetPressed, MouseButton, MouseButtonAction, PacketDirection, VideoFormats, WebRtcSessionAnswer, webrtcSessionAnswerParse, WebRtcSessionOffer, webrtcSessionOfferApply } from "../../uniffi/moonlight_common_bindings"
 import { globalObject, wait } from "../../util"
 import { TrackAudioPlayer } from "../audio/index"
@@ -8,7 +8,7 @@ import { I16_MAX, U16_MAX, U8_MAX } from "../buffer"
 import { createControllerPacketBitflags } from "../gamepad"
 import { Logger } from "../log"
 import { buildPipeline, getPipe, getRootPipe, Pipe, Pipeline, pipelineInputType, pipelineOutputType, pipelineToString } from "../pipeline"
-import { StatValue } from "../stats"
+import { RelayStats, StatValue } from "../stats"
 import { TrackVideoRenderer } from "../video/index"
 import { generateControlPacketConfig, IControlStream, Transport, TransportConnectData, TransportOptions, TransportShutdown } from "./index"
 
@@ -39,6 +39,7 @@ export class WebRTCTransport implements Transport {
 
     private peer: RTCPeerConnection
     private location: string | null = null
+    private relayStats = new RelayStats()
 
     constructor(api: Api, configuration: RTCConfiguration, logger?: Logger) {
         this.logger = logger
@@ -63,8 +64,16 @@ export class WebRTCTransport implements Transport {
         this.peer.addTransceiver("video", { direction: "recvonly" })
         this.peer.addTransceiver("audio", { direction: "recvonly" })
 
-        // Dummy data channel required so that the answerer knows we accept data channels
-        this.peer.createDataChannel("dummy")
+        // Creating this channel also makes the offer include SCTP for remote input.
+        const statsChannel = this.peer.createDataChannel("moonlight.stats", { ordered: false, maxPacketLifeTime: 500 })
+        statsChannel.addEventListener("message", ({ data }) => {
+            if (typeof data !== "string") return
+            try {
+                this.relayStats.update(JSON.parse(data) as StreamStatsClientboundMessage)
+            } catch {
+                // Diagnostics may be missing when using a different gateway version.
+            }
+        })
     }
 
     private sdpOfferOptions: WebRtcSessionOffer | null = null
@@ -382,16 +391,11 @@ export class WebRTCTransport implements Transport {
     private lastTotalDecodeTime = 0
     private lastFramesDecoded = 0
     async getStats(): Promise<Record<string, StatValue>> {
-        const out: Record<string, StatValue> = {}
-
-        // Control Stream
-        // TODO
+        const out = this.relayStats.read()
 
         const stats = await this.peer.getStats()
 
         for (const [_key, value] of stats) {
-            console.debug(value)
-
             // Video Stream
             if ("type" in value && "kind" in value
                 && value.type == "inbound-rtp" && value.kind == "video"
@@ -403,6 +407,20 @@ export class WebRTCTransport implements Transport {
                     out.codecSdpFmtpLine = codec.sdpFmtpLine
                 }
                 out.resolution = `Width: ${value?.frameWidth}, Height: ${value?.frameHeight}`
+
+                const transport = stats.get(value.transportId)
+                const candidatePair = stats.get(transport?.selectedCandidatePairId)
+                if (Number.isFinite(candidatePair?.currentRoundTripTime)) {
+                    out.relayToClientRttMs = candidatePair.currentRoundTripTime * 1000
+                }
+
+                out.videoSampleId = value.id
+                out.videoSampleTimestamp = value.timestamp
+                out.videoBytesReceived = value.bytesReceived
+                out.framesReceived = value.framesReceived
+                out.totalDecodeTime = value.totalDecodeTime
+                out.jitterBufferDelay = value.jitterBufferDelay
+                out.jitterBufferEmittedCount = value.jitterBufferEmittedCount
 
                 out.framesDecoded = value?.framesDecoded
                 out.framesDropped = value?.framesDropped
