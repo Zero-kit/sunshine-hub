@@ -13,8 +13,6 @@ const dismiss = element("player-dismiss");
 const overlay = element("modal-overlay");
 const upstreamModal = element("modal-parent");
 const menu = element("player-menu");
-const videoFitButtons = menu.querySelectorAll("button[data-video-fit]");
-const videoFitPreferenceKey = "hub.player.videoFit";
 const network = element("player-network");
 const networkPanel = element("player-network-panel");
 const networkSettings = element("player-network-settings");
@@ -85,7 +83,6 @@ const sampler = networkSampler({
 
 try { preferences.value = localStorage.getItem("hub.player.shortcuts") === "raw" ? "raw" : "auto"; } catch {}
 try { gameMousePreferred = gameMousePreference !== null && localStorage.getItem(gameMousePreference) === "1"; } catch {}
-try { if (localStorage.getItem(videoFitPreferenceKey) === "contain") setVideoFit("contain"); } catch {}
 try {
   const saved = JSON.parse(localStorage.getItem(networkPreferenceKey));
   networkPreference.enabled = saved?.enabled === true;
@@ -600,21 +597,6 @@ toggle.addEventListener("click", (event) => {
   else dismissControls(event.detail > 0);
 });
 dismiss.addEventListener("click", () => dismissControls(true));
-function setVideoFit(fit) {
-  document.body.dataset.videoFit = fit;
-  for (const button of videoFitButtons) {
-    button.setAttribute("aria-pressed", String(button.dataset.videoFit === fit));
-  }
-  syncVideoFit();
-  updateCursor();
-}
-for (const button of videoFitButtons) {
-  button.addEventListener("click", () => {
-    const fit = button.dataset.videoFit;
-    setVideoFit(fit);
-    try { localStorage.setItem(videoFitPreferenceKey, fit); } catch {}
-  });
-}
 network.addEventListener("click", () => {
   networkPreference.enabled = !networkPreference.enabled;
   saveNetworkPreference();
@@ -735,7 +717,7 @@ function syncVideoFit() {
     return;
   }
   const viewport = streamRoot.getBoundingClientRect();
-  const frame = fittedVideoRect(viewport, aspect, document.body.dataset.videoFit === "cover", captureAspect);
+  const frame = fittedVideoRect(viewport, aspect, captureAspect);
   streamRoot.style.setProperty("--player-frame-width", `${frame.width}px`);
   streamRoot.style.setProperty("--player-frame-height", `${frame.height}px`);
 }
@@ -860,7 +842,7 @@ function bindPlayer() {
       if (!media) return getContainedRect();
       const aspect = videoAspect(media, getContainedRect);
       return aspect > 0
-        ? fittedVideoRect(media.getBoundingClientRect(), aspect, document.body.dataset.videoFit === "cover")
+        ? fittedVideoRect(media.getBoundingClientRect(), aspect)
         : getContainedRect();
     };
     syncVideoFit();

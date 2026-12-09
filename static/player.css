@@ -4,14 +4,12 @@ html.player-theme { --player-bg: #000; background: var(--player-bg); overflow: h
 body.hub-player {
   margin: 0;
   overflow: hidden;
-  --player-object-fit: contain;
   background: var(--player-bg);
   color: var(--text);
   font-family: inherit;
   font-size: 15px;
   line-height: 1.45;
 }
-.hub-player[data-video-fit="cover"] { --player-object-fit: cover; }
 body.hub-player::before { content: none; }
 
 .hub-player #root {
@@ -29,7 +27,7 @@ body.hub-player::before { content: none; }
   height: var(--player-frame-height, 100%);
   max-width: none;
   max-height: none;
-  object-fit: var(--player-object-fit);
+  object-fit: contain;
   object-position: center;
   transition: none;
 }
@@ -42,7 +40,7 @@ body.hub-player::before { content: none; }
   width: 100%;
   height: var(--stream-video-height, 100%);
   max-height: 100%;
-  object-fit: var(--player-object-fit);
+  object-fit: contain;
 }
 
 /* The gateway injects its theme after this stylesheet. Keep Hub colors local. */

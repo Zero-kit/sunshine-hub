@@ -7,9 +7,8 @@ export function videoAspect(media, fallback) {
   return rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 0;
 }
 
-export function fittedVideoRect(box, aspect, cover, captureAspect = aspect) {
-  const captureWidthAtBoxHeight = box.height * captureAspect;
-  const captureWidth = cover ? Math.max(box.width, captureWidthAtBoxHeight) : Math.min(box.width, captureWidthAtBoxHeight);
+export function fittedVideoRect(box, aspect, captureAspect = aspect) {
+  const captureWidth = Math.min(box.width, box.height * captureAspect);
   // Sunshine centers the capture inside the frame. Return the full frame for input mapping.
   const width = captureWidth / Math.min(1, captureAspect / aspect);
   const height = width / aspect;
