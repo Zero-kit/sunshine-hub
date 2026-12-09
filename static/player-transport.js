@@ -10,6 +10,18 @@
           url.pathname === "/watch/api/host/stream/web_socket") {
         url.searchParams.set("hubPage", page);
         args[0] = url.href;
+        const socket = Reflect.construct(Socket, args, target);
+        const confirm = ({ data }) => {
+          if (typeof data !== "string") return;
+          let message;
+          try { message = JSON.parse(data); } catch { return; }
+          if (!Number.isInteger(message?.Response?.video_codec)) return;
+          socket.removeEventListener("message", confirm);
+          document.body.dataset.streamConfirmed = "true";
+          document.dispatchEvent(new Event("hub-stream-confirmed"));
+        };
+        socket.addEventListener("message", confirm);
+        return socket;
       }
       return Reflect.construct(Socket, args, target);
     },

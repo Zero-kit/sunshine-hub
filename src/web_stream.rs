@@ -19,7 +19,7 @@ use std::{
     net::{Ipv4Addr, SocketAddrV4},
     time::Duration,
 };
-use tokio::{io::copy_bidirectional, net::TcpStream, time::timeout};
+use tokio::{io, net::TcpStream, time::timeout};
 
 mod managed;
 mod provision;
@@ -532,16 +532,20 @@ impl WebStreamConfig {
             tokio::spawn(async move {
                 let _transport = transport;
                 if let Ok((client, server)) = tokio::try_join!(client, server) {
-                    let mut client = TokioIo::new(client);
-                    let mut server = TokioIo::new(server);
-                    let relay = copy_bidirectional(&mut client, &mut server);
-                    if let Some(lease) = lease {
-                        tokio::select! {
-                            _ = relay => {}
-                            _ = lease.end() => {}
+                    let (mut client_read, mut client_write) = io::split(TokioIo::new(client));
+                    let (mut server_read, mut server_write) = io::split(TokioIo::new(server));
+                    // Either peer ending the WebSocket ends the relay. The gateway
+                    // may still be driving its native stream to finish disconnecting.
+                    let lease_end = async {
+                        match lease {
+                            Some(lease) => lease.end().await,
+                            None => std::future::pending().await,
                         }
-                    } else {
-                        let _ = relay.await;
+                    };
+                    tokio::select! {
+                        _ = io::copy(&mut client_read, &mut server_write) => {}
+                        _ = io::copy(&mut server_read, &mut client_write) => {}
+                        _ = lease_end => {}
                     }
                 }
             });

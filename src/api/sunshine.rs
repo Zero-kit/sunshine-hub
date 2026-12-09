@@ -8,6 +8,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+const START_MARKER_TIMEOUT: Duration = Duration::from_millis(750);
+
 #[derive(Clone, Copy, PartialEq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum RestartStatus {
@@ -177,6 +179,13 @@ pub(super) async fn route(
                             result
                         }
                         _ => {
+                            let before = tokio::time::timeout(
+                                START_MARKER_TIMEOUT,
+                                management::sunshine_start_marker(pairing, &host),
+                            )
+                            .await
+                            .ok()
+                            .flatten();
                             let result = management::restart(pairing, &host).await;
                             let acknowledged = result.is_ok();
                             if acknowledged
@@ -191,7 +200,7 @@ pub(super) async fn route(
                                 tokio::spawn(app.clone().check_restart(
                                     discovery.clone(),
                                     id,
-                                    acknowledged,
+                                    before,
                                 ));
                             }
                             result?
@@ -235,7 +244,7 @@ impl App {
         self: Arc<Self>,
         discovery: Arc<Discovery>,
         id: String,
-        acknowledged: bool,
+        before: Option<String>,
     ) {
         let started = Instant::now();
         let mut saw_disconnect = false;
@@ -244,24 +253,35 @@ impl App {
             let Some(host) = discovery.get(&id) else {
                 break RestartStatus::Unavailable;
             };
-            if discovery.confirmed_state(&host).await.is_some()
+            let reachable = discovery.confirmed_state(&host).await.is_some()
                 && self
                     .pairing
                     .management_call(&host, Method::GET, "/api/config", None)
                     .await
-                    .is_ok()
-            {
+                    .is_ok();
+            let mut new_start = false;
+            if let Some(before) = before.as_deref().filter(|_| reachable && !saw_disconnect) {
+                new_start = tokio::time::timeout(
+                    START_MARKER_TIMEOUT,
+                    management::sunshine_start_marker(&self.pairing, &host),
+                )
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|current| current.as_str() > before);
+            }
+            if reachable && (saw_disconnect || new_start) {
                 discovery.refresh_host(&host).await;
-                break if acknowledged || saw_disconnect {
-                    RestartStatus::Recovered
-                } else {
+                break RestartStatus::Recovered;
+            }
+            if started.elapsed() >= Duration::from_secs(25) {
+                break if reachable {
                     RestartStatus::Reachable
+                } else {
+                    RestartStatus::Unavailable
                 };
             }
-            saw_disconnect = true;
-            if started.elapsed() >= Duration::from_secs(25) {
-                break RestartStatus::Unavailable;
-            }
+            saw_disconnect |= !reachable;
             tokio::time::sleep(Duration::from_secs(2)).await;
         };
         self.restarts

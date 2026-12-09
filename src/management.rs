@@ -205,11 +205,23 @@ pub(super) fn stream_log_event(line: &str) -> Option<StreamLogEvent> {
 
 pub async fn stream_log_checkpoint(pairing: &Pairing, host: &PublicHost) -> Option<String> {
     let log = pairing.management_log(host).await.ok()?;
-    std::str::from_utf8(&log)
+    last_stream_event(complete_stream_log(&log).ok()?)
+}
+
+fn last_stream_event(log: &str) -> Option<String> {
+    log.lines()
+        .rev()
+        .find(|line| stream_log_event(line).is_some())
+        .map(str::to_owned)
+}
+
+pub async fn sunshine_start_marker(pairing: &Pairing, host: &PublicHost) -> Option<String> {
+    let bytes = pairing.management_log(host).await.ok()?;
+    complete_stream_log(&bytes)
         .ok()?
         .lines()
         .rev()
-        .find(|line| stream_log_event(line).is_some())
+        .find(|line| stream_log_event(line) == Some(StreamLogEvent::ServerStarted))
         .map(str::to_owned)
 }
 
@@ -220,16 +232,23 @@ pub enum StreamActivity {
     Unconfirmed,
 }
 
-pub async fn stream_activity_since(
+pub struct StreamLogEvidence {
+    pub activity: StreamActivity,
+    pub latest_event: Option<String>,
+}
+
+pub async fn stream_log_evidence(
     pairing: &Pairing,
     host: &PublicHost,
     checkpoint: &str,
-) -> ApiResult<StreamActivity> {
+    allow_launch_without_stream: bool,
+) -> ApiResult<StreamLogEvidence> {
     let bytes = pairing.management_log(host).await?;
-    Ok(stream_log_activity(
-        complete_stream_log(&bytes)?,
-        checkpoint,
-    ))
+    let log = complete_stream_log(&bytes)?;
+    Ok(StreamLogEvidence {
+        activity: stream_log_activity(log, checkpoint, allow_launch_without_stream),
+        latest_event: last_stream_event(log),
+    })
 }
 
 pub async fn idle_desktop_session(pairing: &Pairing, host: &PublicHost) -> ApiResult<bool> {
@@ -243,7 +262,7 @@ pub async fn idle_desktop_session(pairing: &Pairing, host: &PublicHost) -> ApiRe
     });
     Ok(checkpoint.is_some_and(|line| {
         line.ends_with("]: Info: Executing [Desktop]")
-            && stream_log_activity(log, line) == StreamActivity::Idle
+            && stream_log_activity(log, line, false) == StreamActivity::Idle
     }))
 }
 
@@ -255,7 +274,11 @@ fn complete_stream_log(log: &[u8]) -> ApiResult<&str> {
     Ok(text)
 }
 
-fn stream_log_activity(log: &str, checkpoint: &str) -> StreamActivity {
+fn stream_log_activity(
+    log: &str,
+    checkpoint: &str,
+    allow_launch_without_stream: bool,
+) -> StreamActivity {
     use StreamLogEvent::*;
     let mut lines = log.lines();
     if !lines.any(|line| line == checkpoint) {
@@ -264,7 +287,16 @@ fn stream_log_activity(log: &str, checkpoint: &str) -> StreamActivity {
     // Count only sessions in a continuous sequence anchored by a start that
     // Sunshine reported as the sole session. Every later count must agree.
     let mut counts: Option<(u32, u32)> = None;
+    let mut saw_launch = false;
+    let mut launch_only = allow_launch_without_stream;
     for event in lines.filter_map(stream_log_event) {
+        match event {
+            AppStarted => {
+                launch_only &= !saw_launch;
+                saw_launch = true;
+            }
+            _ => launch_only = false,
+        }
         counts = match (counts, event) {
             (_, ServerStarted) => return StreamActivity::Unconfirmed,
             (_, SessionStarted(Some(1))) => Some((1, 1)),
@@ -283,6 +315,7 @@ fn stream_log_activity(log: &str, checkpoint: &str) -> StreamActivity {
     match counts {
         Some((0, 0)) => StreamActivity::Idle,
         Some(_) => StreamActivity::Active,
+        None if launch_only && saw_launch => StreamActivity::Idle,
         None => StreamActivity::Unconfirmed,
     }
 }
@@ -325,20 +358,57 @@ mod tests {
                 "[2026-01-01 12:00:03.000]: Info: CLIENT DISCONNECTED\n",
             )
         );
-        assert_eq!(stream_log_activity(&log, checkpoint), StreamActivity::Idle);
         assert_eq!(
-            stream_log_activity(&log, log.lines().last().unwrap()),
+            stream_log_activity(&log, checkpoint, false),
+            StreamActivity::Idle
+        );
+        assert_eq!(
+            stream_log_activity(&log, log.lines().last().unwrap(), false),
             StreamActivity::Unconfirmed
         );
         assert_eq!(
-            stream_log_activity(&log.replace("sessions: 1", "sessions: 2"), checkpoint),
+            stream_log_activity(
+                &log.replace("sessions: 1", "sessions: 2"),
+                checkpoint,
+                false
+            ),
             StreamActivity::Unconfirmed
         );
         let restarted =
             format!("{log}[2026-01-01 12:00:04.000]: Info: Sunshine version: fixture\n");
         assert_eq!(
-            stream_log_activity(&restarted, checkpoint),
+            stream_log_activity(&restarted, checkpoint, false),
             StreamActivity::Unconfirmed
+        );
+    }
+
+    #[test]
+    fn a_fresh_launch_without_transport_requires_an_app_start_and_no_stream_activity() {
+        let checkpoint = "[2026-01-01 12:00:00.000]: Info: Sunshine version: fixture";
+        let start = "[2026-01-01 12:00:01.000]: Info: Executing: [fixture.exe] in [Game]";
+        let launched = format!("{checkpoint}\n{start}\n");
+        assert_eq!(
+            stream_log_activity(&launched, checkpoint, true),
+            StreamActivity::Idle
+        );
+        assert_eq!(
+            stream_log_activity(&launched, checkpoint, false),
+            StreamActivity::Unconfirmed
+        );
+        assert_eq!(
+            stream_log_activity(checkpoint, checkpoint, true),
+            StreamActivity::Unconfirmed
+        );
+        assert_eq!(
+            stream_log_activity(&format!("{launched}{start}\n"), checkpoint, true),
+            StreamActivity::Unconfirmed
+        );
+        let connecting = format!(
+            "{launched}[2026-01-01 12:00:02.000]: Info: New streaming session started [active sessions: 1]\n"
+        );
+        assert_eq!(
+            stream_log_activity(&connecting, checkpoint, true),
+            StreamActivity::Active
         );
     }
 }

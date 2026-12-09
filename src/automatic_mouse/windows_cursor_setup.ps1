@@ -58,9 +58,13 @@ try {
     $apps = '@APPS_FILE@'
     $start = [Diagnostics.ProcessStartInfo]::new($file, "verify $apps".TrimEnd())
     $start.UseShellExecute = $false
+    $start.CreateNoWindow = $true
     $process = [Diagnostics.Process]::Start($start)
     try {
-        $process.WaitForExit()
+        if (!$process.WaitForExit(8000)) {
+            $process.Kill()
+            throw 'The Hub cursor launcher timed out.'
+        }
         if ($process.ExitCode -ne 0 -or [IO.File]::Exists($fault) -or ![IO.File]::Exists($sampled)) {
             throw 'The Hub cursor launcher did not produce a usable sample.'
         }

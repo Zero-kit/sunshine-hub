@@ -88,10 +88,37 @@ pub struct WatchedSession {
     pub target: Target,
     pub log_checkpoint: Option<String>,
     pub recovered: bool,
+    #[serde(default, alias = "awaiting_socket_confirmation")]
+    pub awaiting_confirmation: bool,
+    #[serde(default)]
+    pub started_from_idle: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_attempt: Option<CloseAttempt>,
     last_seen: SystemTime,
     retries: u8,
     #[serde(skip)]
     close_after: Option<Instant>,
+}
+
+impl WatchedSession {
+    fn new(page: &Page, awaiting_confirmation: bool) -> Self {
+        Self {
+            target: page.target.clone(),
+            log_checkpoint: page.log_checkpoint.clone(),
+            recovered: page.recovered,
+            awaiting_confirmation,
+            started_from_idle: false,
+            close_attempt: None,
+            last_seen: SystemTime::now(),
+            retries: 0,
+            close_after: None,
+        }
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub struct CloseAttempt {
+    pub latest_event: Option<String>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -117,21 +144,12 @@ impl State {
         };
         page.connected = true;
         if page.managed {
-            self.sessions.insert(
-                page.target.host.clone(),
-                WatchedSession {
-                    target: page.target.clone(),
-                    log_checkpoint: page.log_checkpoint.clone(),
-                    recovered: page.recovered
-                        || self
-                            .sessions
-                            .get(&page.target.host)
-                            .is_some_and(|session| session.recovered),
-                    last_seen: SystemTime::now(),
-                    retries: 0,
-                    close_after: None,
-                },
-            );
+            let mut session = WatchedSession::new(page, false);
+            session.recovered |= self
+                .sessions
+                .get(&page.target.host)
+                .is_some_and(|previous| previous.recovered);
+            self.sessions.insert(page.target.host.clone(), session);
         } else {
             self.sessions.remove(&page.target.host);
         }
@@ -208,8 +226,7 @@ impl StreamPages {
 
     fn save(&self, state: &State) -> bool {
         if let Some(path) = &self.path {
-            // Serialize each small update under the state lock, including the
-            // removal before a close request, so an older snapshot cannot win.
+            // Serialize updates under the state lock so older snapshots cannot win.
             if let Err(error) = config::write_json(path, state) {
                 eprintln!("无法保存网页串流跟踪：{error}");
                 return false;
@@ -365,6 +382,15 @@ impl StreamPages {
         Some((page.target.host.clone(), page.log_checkpoint.clone()?))
     }
 
+    pub async fn needs_transport_confirmation(&self, id: &str) -> bool {
+        self.state
+            .lock()
+            .await
+            .pages
+            .get(id)
+            .is_some_and(|page| page.managed && !page.connected)
+    }
+
     // The caller holds the host lock through probe recovery and transport attachment.
     pub async fn take_mouse_recovery_target(&self, id: &str) -> Option<Target> {
         let mut state = self.state.lock().await;
@@ -399,8 +425,47 @@ impl StreamPages {
     }
 
     pub async fn attach_rtc(&self, id: &str, stream: u32) {
-        if let Some(page) = self.state.lock().await.pages.get_mut(id) {
+        let mut state = self.state.lock().await;
+        if let Some(page) = state.pages.get_mut(id) {
             page.rtc = Some((stream, Instant::now()));
+            // The gateway starts the Sunshine stream before returning its answer.
+            // The tab may close before the player reports its first frame.
+            if page.managed && !page.connected {
+                state.confirm_connection(id);
+                self.save(&state);
+            }
+        }
+    }
+
+    pub async fn observe_stream_attempt(
+        &self,
+        id: &str,
+        checkpoint: Option<String>,
+        started_from_idle: bool,
+    ) {
+        let mut state = self.state.lock().await;
+        let Some(page) = state
+            .pages
+            .get_mut(id)
+            .filter(|page| page.managed && !page.connected)
+        else {
+            return;
+        };
+        // A page can close before its transport reports that Sunshine started.
+        if checkpoint.is_some() {
+            page.log_checkpoint.clone_from(&checkpoint);
+        }
+        let mut candidate = WatchedSession::new(page, true);
+        candidate.log_checkpoint = checkpoint;
+        candidate.started_from_idle = started_from_idle;
+        let host = page.target.host.clone();
+        if state
+            .sessions
+            .get(&host)
+            .is_none_or(|session| session.awaiting_confirmation)
+        {
+            state.sessions.insert(host, candidate);
+            self.save(&state);
         }
     }
 
@@ -515,6 +580,25 @@ impl StreamPages {
         self.set_cleanup_status(host, CleanupStatus::Retrying);
         self.save(&state);
         true
+    }
+
+    pub async fn begin_close(&self, host: &str, latest_event: Option<String>) -> bool {
+        let mut state = self.state.lock().await;
+        let Some(session) = state.sessions.get_mut(host) else {
+            return false;
+        };
+        if session.close_attempt.is_some() {
+            return true;
+        }
+        // Keep the original baseline across retries and Hub restarts.
+        session.close_attempt = Some(CloseAttempt { latest_event });
+        if self.save(&state) {
+            return true;
+        }
+        if let Some(session) = state.sessions.get_mut(host) {
+            session.close_attempt = None;
+        }
+        false
     }
 
     pub async fn finish_cleanup(&self, host: &str) -> bool {
@@ -633,7 +717,6 @@ mod tests {
             .issue(&target.host, target.app, Some("checkpoint".into()))
             .await?;
         let page = pages.open(target.clone(), Some(&launch)).await?;
-        pages.touch(&page, true).await;
         pages.attach_rtc(&page, 42).await;
         drop(pages);
 
@@ -649,7 +732,7 @@ mod tests {
                 .is_empty()
         );
         assert!(pages.due_cleanup(Instant::now()).await.is_empty());
-        pages.leave(&page, true).await;
+        pages.leave(&page, false).await;
         drop(pages);
 
         let pages = StreamPages::load(path.clone());

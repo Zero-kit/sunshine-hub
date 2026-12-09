@@ -3,6 +3,7 @@ use crate::{
     access::SessionLease,
     discovery::{Discovery, PublicHost},
     management::{self, StreamActivity},
+    pairing::Pairing,
     stream_pages::{CONFIRM_CLOSE_WAIT, CleanupStatus, RetainedReason, Target, WatchedSession},
     web_stream,
 };
@@ -186,24 +187,78 @@ pub(super) async fn route(
                 .ok_or_else(missing)?;
             drop(guard);
             if rtc_offer {
-                let response = gateway.proxy(request, lease, None).await?;
-                if response.status() == StatusCode::CREATED {
-                    if let Some(stream) = header_value(response.headers(), "location")
-                        .and_then(|location| {
-                            location.strip_prefix("/watch/api/host/stream/webrtc/")
-                        })
-                        .and_then(|id| id.parse::<u32>().ok())
-                    {
-                        app.stream_pages.attach_rtc(&page, stream).await;
+                // Keep tracking the offer if the browser closes while the gateway is starting it.
+                return tokio::spawn(async move {
+                    let _transport = transport;
+                    let gateway = app.gateway.as_ref().ok_or_else(missing)?;
+                    if app.stream_pages.needs_transport_confirmation(&page).await {
+                        if let Some(host) = discovery.get(&host) {
+                            let checkpoint = transport_checkpoint(&app.pairing, &host).await;
+                            let started_from_idle = checkpoint.is_some()
+                                && tokio::time::timeout(
+                                    Duration::from_millis(750),
+                                    discovery.running_app(&host),
+                                )
+                                .await
+                                .is_ok_and(|app_id| app_id == Some(0));
+                            // Record the attempt before it can start Sunshine, even if the
+                            // gateway fails before it creates a WebRTC stream ID.
+                            app.stream_pages
+                                .observe_stream_attempt(&page, checkpoint, started_from_idle)
+                                .await;
+                        }
                     }
-                }
-                drop(transport);
-                return Ok(response);
+                    let response = gateway.proxy(request, lease, None).await?;
+                    if response.status() == StatusCode::CREATED {
+                        if let Some(stream) = header_value(response.headers(), "location")
+                            .and_then(|location| {
+                                location.strip_prefix("/watch/api/host/stream/webrtc/")
+                            })
+                            .and_then(|id| id.parse::<u32>().ok())
+                        {
+                            app.stream_pages.attach_rtc(&page, stream).await;
+                        }
+                    }
+                    Ok(response)
+                })
+                .await
+                .map_err(ApiError::internal)?;
             }
-            return gateway.proxy(request, lease, Some(transport)).await;
+            let response = gateway
+                .proxy(request, lease, Some(transport.clone()))
+                .await?;
+            if response.status() == StatusCode::SWITCHING_PROTOCOLS
+                && app.stream_pages.needs_transport_confirmation(&page).await
+            {
+                // The client cannot send its launch request until it receives this response.
+                let checkpoint = if let Some(host) = discovery.get(&host) {
+                    transport_checkpoint(&app.pairing, &host).await
+                } else {
+                    None
+                };
+                app.stream_pages
+                    .observe_stream_attempt(&page, checkpoint, false)
+                    .await;
+            }
+            return Ok(response);
         }
     }
     gateway.proxy(request, lease, None).await
+}
+
+async fn transport_checkpoint(pairing: &Pairing, host: &PublicHost) -> Option<String> {
+    // Retry a transient log failure while the client still cannot launch Sunshine.
+    for budget in [750, 400] {
+        if let Ok(Some(checkpoint)) = tokio::time::timeout(
+            Duration::from_millis(budget),
+            management::stream_log_checkpoint(pairing, host),
+        )
+        .await
+        {
+            return Some(checkpoint);
+        }
+    }
+    None
 }
 
 async fn launch(
@@ -285,7 +340,7 @@ fn launch_error(id: &str, error: ApiError) -> Response {
 }
 
 enum CleanupDecision {
-    Close,
+    Close(Option<String>),
     Retry(RetainedReason),
     Retain(RetainedReason),
 }
@@ -412,35 +467,41 @@ impl App {
         {
             return;
         }
-        let saved = self.stream_pages.finish_cleanup(&target.host).await;
-        if let CleanupDecision::Retry(reason) | CleanupDecision::Retain(reason) = decision {
-            // Publish the reason after refreshing the host. An old "free"
-            // record would otherwise clear the reason while refresh is in flight.
-            if discovery.refresh_host(&host).await.as_deref() == Some("free") {
-                self.finish_idle_mouse_setup(&host).await;
+        let latest_event = match decision {
+            CleanupDecision::Close(latest_event) => latest_event,
+            CleanupDecision::Retry(reason) | CleanupDecision::Retain(reason) => {
+                self.stream_pages.finish_cleanup(&target.host).await;
+                // Refresh first so an old "free" record cannot clear the retention reason.
+                if discovery.refresh_host(&host).await.as_deref() == Some("free") {
+                    self.finish_idle_mouse_setup(&host).await;
+                }
+                self.stream_pages.retain_session(&target.host, reason);
+                return;
             }
-            self.stream_pages.retain_session(&target.host, reason);
-            return;
-        }
-        if !saved {
+        };
+        if !self
+            .stream_pages
+            .begin_close(&target.host, latest_event)
+            .await
+        {
             self.stream_pages
                 .set_cleanup_status(&target.host, CleanupStatus::Failed);
             return;
         }
-        let result = management::end_session(&self.pairing, &host).await;
-        self.stream_pages.set_cleanup_status(
-            &target.host,
-            if result.is_ok() {
-                CleanupStatus::Requested
-            } else {
-                CleanupStatus::Failed
-            },
-        );
-        drop(management_guard);
-        if let Err(error) = result {
+        if let Err(error) = management::end_session(&self.pairing, &host).await {
             eprintln!("关闭网页后无法结束 Sunshine 会话：{error}");
+            if !self.stream_pages.retry_cleanup(&target.host).await {
+                self.stream_pages.finish_cleanup(&target.host).await;
+                discovery.refresh_host(&host).await;
+                self.stream_pages
+                    .set_cleanup_status(&target.host, CleanupStatus::Failed);
+            }
             return;
         }
+        self.stream_pages.finish_cleanup(&target.host).await;
+        self.stream_pages
+            .set_cleanup_status(&target.host, CleanupStatus::Requested);
+        drop(management_guard);
         // Sunshine can accept the close before its serverinfo changes to free.
         let host_id = target.host.clone();
         tokio::spawn(async move {
@@ -484,18 +545,17 @@ impl App {
         let Ok(clients) = management::paired_clients(&self.pairing, host).await else {
             return Retry(RetainedReason::ClientsUnconfirmed);
         };
-        let enabled: Vec<_> = clients.iter().filter(|client| client.enabled).collect();
-        if enabled.is_empty() {
+        let enabled_count = clients.iter().filter(|client| client.enabled).count();
+        if enabled_count == 0 {
             return Retain(RetainedReason::ClientsUnconfirmed);
         }
-        let verified = self.gateway.as_ref().is_some_and(|gateway| {
-            enabled
-                .iter()
-                .filter_map(|client| client.uuid.as_deref())
-                .any(|uuid| gateway.owns_client(&host.id, uuid))
-        });
-        if !verified {
+        let Some(gateway) = &self.gateway else {
             return Retain(RetainedReason::ClientUnverified);
+        };
+        match gateway.verify_client(&host.id, &clients).await {
+            Ok(true) => {}
+            Ok(false) => return Retain(RetainedReason::ClientUnverified),
+            Err(_) => return Retry(RetainedReason::ClientsUnconfirmed),
         }
         let Some(app_id) = discovery.running_app(host).await else {
             return Retry(RetainedReason::SessionUnconfirmed);
@@ -503,18 +563,49 @@ impl App {
         if app_id == 0 || app_id != u64::from(session.target.app) {
             return Retain(RetainedReason::SessionUnconfirmed);
         }
-        if enabled.len() == 1 && !session.recovered {
-            return Close;
+        if session.awaiting_confirmation && enabled_count != 1 {
+            return Retain(RetainedReason::SessionUnconfirmed);
+        }
+        if let Some(attempt) = &session.close_attempt {
+            // A lost response can mean Sunshine already acted. Any new stream or
+            // application event makes it unsafe to repeat the request.
+            let Some(baseline) = &attempt.latest_event else {
+                return Retain(RetainedReason::ActivityUnconfirmed);
+            };
+            return match management::stream_log_checkpoint(&self.pairing, host).await {
+                Some(latest) if latest == *baseline => Close(Some(latest)),
+                Some(_) => Retain(RetainedReason::ActivityUnconfirmed),
+                None => Retry(RetainedReason::ActivityUnconfirmed),
+            };
+        }
+        if enabled_count == 1 && !session.recovered && !session.awaiting_confirmation {
+            let latest_event = tokio::time::timeout(
+                Duration::from_millis(750),
+                management::stream_log_checkpoint(&self.pairing, host),
+            )
+            .await
+            .ok()
+            .flatten();
+            return Close(latest_event);
         }
         // Read the latest log just before requesting close. Sunshine does not
         // provide an atomic check-and-close operation for idle applications.
         let Some(checkpoint) = session.log_checkpoint.as_deref() else {
             return Retain(RetainedReason::ActivityUnconfirmed);
         };
-        match management::stream_activity_since(&self.pairing, host, checkpoint).await {
-            Ok(StreamActivity::Idle) => Close,
-            Ok(StreamActivity::Active) => Retain(RetainedReason::ClientsActive),
-            Ok(StreamActivity::Unconfirmed) => Retain(RetainedReason::ActivityUnconfirmed),
+        match management::stream_log_evidence(
+            &self.pairing,
+            host,
+            checkpoint,
+            session.awaiting_confirmation && session.started_from_idle,
+        )
+        .await
+        {
+            Ok(log) => match log.activity {
+                StreamActivity::Idle => Close(log.latest_event),
+                StreamActivity::Active => Retain(RetainedReason::ClientsActive),
+                StreamActivity::Unconfirmed => Retain(RetainedReason::ActivityUnconfirmed),
+            },
             Err(_) => Retry(RetainedReason::ActivityUnconfirmed),
         }
     }

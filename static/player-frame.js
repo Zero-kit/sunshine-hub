@@ -7,17 +7,6 @@ export function videoAspect(media, fallback) {
   return rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 0;
 }
 
-export function coverSize(frameAspect, capture) {
-  if (!capture || !(frameAspect > 0)) return [100, 100];
-  const captureAspect = capture.width / capture.height;
-  // Sunshine centers the capture within the encoded frame. Expand the CSS
-  // fitting box on the padded axis so object-fit covers with actual content.
-  return [
-    100 * Math.max(1, frameAspect / captureAspect),
-    100 * Math.max(1, captureAspect / frameAspect),
-  ];
-}
-
 export function fittedVideoRect(box, aspect, cover) {
   const widthAtBoxHeight = box.height * aspect;
   const useBoxWidth = cover ? widthAtBoxHeight < box.width : widthAtBoxHeight > box.width;

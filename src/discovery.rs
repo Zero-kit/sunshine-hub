@@ -43,6 +43,10 @@ struct Info {
 }
 
 impl Info {
+    fn endpoint(&self) -> SocketAddr {
+        SocketAddr::new(self.ip, self.http_port)
+    }
+
     fn same_saved_details(&self, other: &Self) -> bool {
         self.hostname == other.hostname
             && self.ip == other.ip
@@ -438,6 +442,10 @@ impl Discovery {
             .all(|(from, _)| networks.iter().any(|net| net.contains(from)))
     }
 
+    pub fn ipv6_configured(&self) -> bool {
+        !self.ipv6_networks.is_empty()
+    }
+
     fn present(&self, host: &Host) -> PublicHost {
         let ip = host.info.ip;
         let address = match ip {
@@ -565,6 +573,7 @@ impl Discovery {
         source: Option<&'static str>,
         manual: Option<Manual>,
         refresh_only: bool,
+        unreachable_manual: Option<SocketAddr>,
     ) -> Result<Option<PublicHost>> {
         let discovery = self.clone();
         tokio::task::spawn_blocking(move || {
@@ -575,6 +584,16 @@ impl Discovery {
             // A refresh started before deletion should not recreate the old entry.
             if (refresh_only && existing.is_none()) || !discovery.can_probe(info.ip, manual_probe) {
                 return Ok(None);
+            }
+            // A manual address may have changed while the automatic probe was in flight.
+            if let Some(host) = existing.filter(|host| {
+                !refresh_only
+                    && manual.is_none()
+                    && host.manual.is_some()
+                    && host.info.endpoint() != info.endpoint()
+                    && unreachable_manual != Some(host.info.endpoint())
+            }) {
+                return Ok(Some(discovery.present(host)));
             }
             let id = info.id.clone();
             for host in hosts.values_mut() {
@@ -721,7 +740,7 @@ impl Discovery {
                     alias: alias.trim().into(),
                 };
                 return self
-                    .remember(info, Some("manual"), Some(manual), false)
+                    .remember(info, Some("manual"), Some(manual), false, None)
                     .await;
             }
         }
@@ -738,7 +757,26 @@ impl Discovery {
             .probe(endpoint, source == Some("manual"))
             .await
             .filter(|info| expected.is_none_or(|id| id == info.id))?;
-        match self.remember(info, source, None, expected.is_some()).await {
+        let preferred = expected
+            .is_none()
+            .then(|| self.get(&info.id))
+            .flatten()
+            .filter(|host| host.manual)
+            .map(|host| SocketAddr::new(host.ip, host.http_port))
+            .filter(|preferred| *preferred != endpoint);
+        if let Some(preferred) = preferred {
+            if self
+                .probe(preferred, true)
+                .await
+                .is_some_and(|current| current.id == info.id)
+            {
+                return self.get(&info.id);
+            }
+        }
+        match self
+            .remember(info, source, None, expected.is_some(), preferred)
+            .await
+        {
             Ok(host) => host,
             Err(error) => {
                 eprintln!("{error:#}");
@@ -751,22 +789,29 @@ impl Discovery {
         let hosts: Vec<_> = self.hosts.lock().unwrap().values().cloned().collect();
         stream::iter(hosts)
             .for_each_concurrent(PROBES, |host| async move {
-                let endpoint = SocketAddr::new(host.info.ip, host.info.http_port);
-                let manual = match &host.manual {
+                let endpoint = host.info.endpoint();
+                let mut manual = match &host.manual {
                     Some(manual) => self.resolve_manual(&manual.address, manual.port).await,
                     None => Vec::new(),
                 };
-                if !manual.contains(&endpoint) {
+                let tried_saved_address = manual.contains(&endpoint);
+                manual.sort_by_key(|address| *address != endpoint);
+                for address in manual {
+                    if self
+                        .check(address, Some("manual"), Some(&host.info.id))
+                        .await
+                        .is_some()
+                    {
+                        return;
+                    }
+                }
+                if !tried_saved_address {
                     self.check(
                         endpoint,
                         host.manual.is_some().then_some("manual"),
                         Some(&host.info.id),
                     )
                     .await;
-                }
-                for endpoint in manual {
-                    self.check(endpoint, Some("manual"), Some(&host.info.id))
-                        .await;
                 }
             })
             .await;
@@ -992,14 +1037,14 @@ mod tests {
         let xml = br#"<root status_code="200"><uniqueid>fixture-id</uniqueid><hostname>PC</hostname><appversion>7.1.431.-1</appversion></root>"#;
         let mut info = parse_serverinfo(xml, "127.0.0.1:47989".parse().unwrap()).unwrap();
         discovery
-            .remember(info.clone(), Some("scan"), None, false)
+            .remember(info.clone(), Some("scan"), None, false, None)
             .await
             .unwrap();
         let saved = std::fs::read(&file).unwrap();
         info.state = "busy".into();
         info.currentgame = Some(7);
         let updated = discovery
-            .remember(info.clone(), None, None, true)
+            .remember(info.clone(), None, None, true, None)
             .await
             .unwrap()
             .unwrap();
@@ -1007,7 +1052,7 @@ mod tests {
         assert_eq!(std::fs::read(&file).unwrap(), saved);
         info.ip = "127.0.0.2".parse().unwrap();
         discovery
-            .remember(info, Some("scan"), None, false)
+            .remember(info, Some("scan"), None, false, None)
             .await
             .unwrap();
         let actual: serde_json::Value =

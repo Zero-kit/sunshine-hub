@@ -86,6 +86,9 @@ pub(super) async fn route(
                         record["web_stream_configured"] = json!(true);
                         if gateway.available(&id) {
                             record["web_stream"] = json!(true);
+                            if !gateway.has_verified_client(&id) {
+                                record["web_stream_pairing_unverified"] = json!(true);
+                            }
                         }
                     }
                     if let Some((status, _)) = restarts.get(&id) {
@@ -263,26 +266,22 @@ impl App {
         changes: NetworkChanges,
     ) -> ApiResult<Value> {
         let _guard = self.discovery_settings_lock.lock().await;
-        let settings = if changes.automatic.is_some()
-            || changes.manual.is_some()
-            || changes.interface.is_some()
-        {
-            let current = discovery.network_settings();
-            let automatic = changes.automatic.unwrap_or(current.automatic);
-            let networks = changes.manual.unwrap_or(current.manual);
-            let interface = changes.interface.unwrap_or(current.interface);
-            if !automatic && networks.is_empty() {
-                return Err(ApiError::bad(
-                    "请填写至少一个扫描地址或网段，或启用自动识别局域网",
-                ));
-            }
-            if !discovery.covers_mappings(&networks) {
-                return Err(ApiError::bad("扫描范围需要包含现有连接地址映射的原网段"));
-            }
-            Some(NetworkSettings::new(automatic, networks, interface))
-        } else {
-            None
-        };
+        let update_networks =
+            changes.automatic.is_some() || changes.manual.is_some() || changes.interface.is_some();
+        let current = discovery.network_settings();
+        let automatic = changes.automatic.unwrap_or(current.automatic);
+        let networks = changes.manual.unwrap_or(current.manual);
+        let interface = changes.interface.unwrap_or(current.interface);
+        if !automatic && networks.is_empty() && (scan || !discovery.ipv6_configured()) {
+            return Err(ApiError::bad(
+                "请填写至少一个扫描地址或网段，或启用自动识别局域网",
+            ));
+        }
+        if update_networks && !discovery.covers_mappings(&networks) {
+            return Err(ApiError::bad("扫描范围需要包含现有连接地址映射的原网段"));
+        }
+        let settings =
+            update_networks.then(|| NetworkSettings::new(automatic, networks, interface));
         let configured_networks = settings.as_ref().map(|settings| {
             (
                 settings.automatic,
@@ -342,6 +341,7 @@ fn discovery_preferences(discovery: &Discovery) -> Value {
         .collect();
     json!({"mdns": mdns, "scan": scan, "networks": networks, "mdns_status": discovery.mdns_status(),
         "auto_networks": settings.automatic, "configured_networks": configured,
+        "ipv6_configured": discovery.ipv6_configured(),
         "scan_interface": settings.interface, "scan_interfaces": interfaces})
 }
 

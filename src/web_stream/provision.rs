@@ -39,18 +39,45 @@ pub struct Gateway {
     created_at: Instant,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
 enum GatewayPairing {
-    Verified { gateway_id: u32, client_id: String },
+    Verified {
+        gateway_id: u32,
+        client_id: String,
+    },
+    Pending {
+        gateway_id: u32,
+        client_name: String,
+    },
     Legacy(u32),
 }
 
 impl GatewayPairing {
     fn gateway_id(&self) -> u32 {
         match self {
-            Self::Verified { gateway_id, .. } | Self::Legacy(gateway_id) => *gateway_id,
+            Self::Verified { gateway_id, .. }
+            | Self::Pending { gateway_id, .. }
+            | Self::Legacy(gateway_id) => *gateway_id,
         }
+    }
+
+    fn verified(&self, clients: &[management::PairedClient]) -> Option<Self> {
+        let Self::Pending {
+            gateway_id,
+            client_name,
+        } = self
+        else {
+            return None;
+        };
+        let mut matches = clients
+            .iter()
+            .filter(|client| client.name.as_deref() == Some(client_name));
+        let client_id = matches.next()?.uuid.as_ref().filter(|id| !id.is_empty())?;
+        matches.next().is_none().then(|| Self::Verified {
+            gateway_id: *gateway_id,
+            client_id: client_id.clone(),
+        })
     }
 }
 
@@ -138,9 +165,33 @@ impl Gateway {
         .is_ok_and(|result| matches!(result, Ok(true)))
     }
 
-    pub fn owns_client(&self, host: &str, client_id: &str) -> bool {
-        matches!(self.paired.read().unwrap().get(host),
-            Some(GatewayPairing::Verified { client_id: verified, .. }) if verified == client_id)
+    pub async fn verify_client(
+        &self,
+        host: &str,
+        clients: &[management::PairedClient],
+    ) -> ApiResult<bool> {
+        let Some(mut entry) = self.paired.read().unwrap().get(host).cloned() else {
+            return Ok(false);
+        };
+        if let Some(verified) = entry.verified(clients) {
+            let _guard = self.save_lock.lock().await;
+            let mut paired = self.paired.read().unwrap().clone();
+            if paired.get(host) != Some(&entry) {
+                return Ok(false);
+            }
+            paired.insert(host.to_owned(), verified.clone());
+            self.save(paired).await?;
+            entry = verified;
+        }
+        Ok(matches!(entry, GatewayPairing::Verified { client_id, .. }
+            if clients.iter().any(|client| client.enabled && client.uuid.as_ref() == Some(&client_id))))
+    }
+
+    pub fn has_verified_client(&self, host: &str) -> bool {
+        matches!(
+            self.paired.read().unwrap().get(host),
+            Some(GatewayPairing::Verified { .. })
+        )
     }
 
     pub fn host_id(&self, gateway_id: u32) -> Option<String> {
@@ -193,32 +244,54 @@ impl Gateway {
         }
         // Check management access before asking the gateway to start a pairing request.
         let original = pairing.pending(host).await?;
-        let detail = self.find_or_add(host).await?;
+        let mut detail = self.find_or_add(host).await?;
         let id = gateway_host_id(&detail).ok_or_else(gateway_unavailable)?;
-        let entry = if detail["paired"] == "Paired" {
-            self.paired
-                .read()
-                .unwrap()
-                .get(&host.id)
-                .filter(|entry| entry.gateway_id() == id)
-                .cloned()
-                .unwrap_or(GatewayPairing::Legacy(id))
+        let previous = self
+            .paired
+            .read()
+            .unwrap()
+            .get(&host.id)
+            .filter(|entry| entry.gateway_id() == id)
+            .cloned();
+        let entry = if detail["paired"] == "Paired"
+            && !matches!(previous, Some(GatewayPairing::Legacy(_)))
+        {
+            previous.unwrap_or(GatewayPairing::Legacy(id))
         } else {
-            let client_id = self
+            // Older records lack the PIN-correlated name. Repair earns a new
+            // proof while the previous mapping stays usable until pairing succeeds.
+            if detail["paired"] == "Paired" {
+                detail = self.add_host(host).await?;
+                if detail["paired"] == "Paired" {
+                    return Err(ApiError::conflict("网关未创建可重新配对的主机记录"));
+                }
+            }
+            let id = gateway_host_id(&detail).ok_or_else(gateway_unavailable)?;
+            let client_name = self
                 .approve_gateway_pin(pairing, host, id, &original)
                 .await?;
-            client_id.map_or(GatewayPairing::Legacy(id), |client_id| {
-                GatewayPairing::Verified {
-                    gateway_id: id,
-                    client_id,
-                }
-            })
+            GatewayPairing::Pending {
+                gateway_id: id,
+                client_name,
+            }
         };
-        let _guard = self.save_lock.lock().await;
-        let mut paired = self.paired.read().unwrap().clone();
-        paired.retain(|_, entry| entry.gateway_id() != id);
-        paired.insert(host.id.clone(), entry);
-        self.save(paired).await
+        let id = entry.gateway_id();
+        let verify = matches!(entry, GatewayPairing::Pending { .. });
+        {
+            let _guard = self.save_lock.lock().await;
+            let mut paired = self.paired.read().unwrap().clone();
+            paired.retain(|_, entry| entry.gateway_id() != id);
+            paired.insert(host.id.clone(), entry);
+            self.save(paired).await?;
+        }
+        // Save the PIN-correlated name before fetching the list, so another repair
+        // or cleanup can verify it even if this request cannot finish.
+        if verify {
+            if let Ok(clients) = management::paired_clients(pairing, host).await {
+                self.verify_client(&host.id, &clients).await?;
+            }
+        }
+        Ok(())
     }
 
     pub async fn forget(&self, id: &str) -> ApiResult<()> {
@@ -244,31 +317,51 @@ impl Gateway {
             .await
             .map_err(|_| gateway_unavailable())??;
         let ids = first["hosts"].as_array().ok_or_else(gateway_unavailable)?;
-        let preferred = self.gateway_id(&host.id);
         let mut ids: Vec<_> = ids.iter().filter_map(gateway_host_id).collect();
+        let preferred = self.gateway_id(&host.id).filter(|id| ids.contains(id));
         ids.sort_by_key(|id| Some(*id) != preferred);
         let mut candidates = stream::iter(ids)
             .map(|id| async move {
-                self.config
+                let response = self
+                    .config
                     .get_json(&format!("{WATCH}/api/host?host_id={id}"))
-                    .await
+                    .await;
+                (id, response)
             })
             .buffer_unordered(8);
+        let mut waiting_for_preferred = preferred.is_some();
+        let mut paired = None;
         let mut unpaired = None;
-        while let Some(row) = candidates.next().await {
+        while let Some((id, row)) = candidates.next().await {
+            if Some(id) == preferred {
+                waiting_for_preferred = false;
+            }
             if let Ok(row) = row {
                 let detail = &row["host"];
                 if same_host(detail, host) && !gateway_address_changed(detail, host) {
                     if detail["paired"] == "Paired" {
-                        return Ok(detail.clone());
+                        if Some(id) == preferred {
+                            return Ok(detail.clone());
+                        }
+                        paired.get_or_insert_with(|| detail.clone());
+                    } else {
+                        unpaired = Some(detail.clone());
                     }
-                    unpaired = Some(detail.clone());
+                }
+            }
+            if !waiting_for_preferred {
+                if let Some(detail) = paired.take() {
+                    return Ok(detail);
                 }
             }
         }
         if let Some(detail) = unpaired {
             return Ok(detail);
         }
+        self.add_host(host).await
+    }
+
+    async fn add_host(&self, host: &PublicHost) -> ApiResult<Value> {
         let path = format!("{WATCH}/api/host");
         let body = json!({"address": host.ip.to_string(), "http_port": host.http_port});
         let request = self.request(Method::POST, &path, Some(body))?;
@@ -293,7 +386,7 @@ impl Gateway {
         host: &PublicHost,
         id: u32,
         original: &Value,
-    ) -> ApiResult<Option<String>> {
+    ) -> ApiResult<String> {
         let device = self.config.pair_device_name.as_deref().unwrap_or("roth");
         let mut identity = [0; 8];
         getrandom::fill(&mut identity).map_err(ApiError::internal)?;
@@ -348,18 +441,7 @@ impl Gateway {
         if result["Paired"]["paired"] != "Paired" || !same_host(&result["Paired"], host) {
             return Err(ApiError::conflict("网页串流网关配对未完成，请重试"));
         }
-        // The name ties the new Sunshine UUID to the PIN request we approved.
-        // A gateway can still stream if its Sunshine version does not expose the UUID.
-        let Ok(clients) = management::paired_clients(pairing, host).await else {
-            return Ok(None);
-        };
-        let mut matching = clients
-            .into_iter()
-            .filter(|client| client.name.as_deref() == Some(&client_name));
-        let found = matching
-            .next()
-            .and_then(|client| client.uuid.filter(|id| !id.is_empty()));
-        Ok(found.filter(|_| matching.next().is_none()))
+        Ok(client_name)
     }
 
     fn request(
@@ -448,8 +530,8 @@ fn pending_rows(data: &Value) -> impl Iterator<Item = &Value> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn saved_gateway_ids_are_compatible_without_granting_unverified_cleanup() {
+    #[tokio::test]
+    async fn saved_gateway_ids_are_compatible_without_granting_unverified_cleanup() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("web-stream-hosts.json");
         config::write_json(
@@ -473,10 +555,61 @@ mod tests {
 
         assert_eq!(gateway.host_id(1).as_deref(), Some("existing-host"));
         assert!(gateway.available("existing-host"));
-        assert!(!gateway.owns_client("existing-host", "sunshine-client-id"));
-        assert!(gateway.owns_client("new-host", "sunshine-client-id"));
-        assert!(!gateway.owns_client("new-host", "other-client-id"));
+        let clients = [management::PairedClient {
+            name: None,
+            uuid: Some("sunshine-client-id".into()),
+            enabled: true,
+        }];
+        assert!(
+            !gateway
+                .verify_client("existing-host", &clients)
+                .await
+                .unwrap()
+        );
+        assert!(gateway.verify_client("new-host", &clients).await.unwrap());
+        assert!(!gateway.verify_client("new-host", &[]).await.unwrap());
         assert_eq!(gateway.host_id(3).as_deref(), Some("configured-host"));
-        assert!(!gateway.owns_client("configured-host", "sunshine-client-id"));
+        assert!(
+            !gateway
+                .verify_client("configured-host", &clients)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_pairing_requires_a_unique_name_and_persists_the_verified_id() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("web-stream-hosts.json");
+        config::write_json(
+            &path,
+            &json!({"host": {"gateway_id": 2, "client_name": "unique PIN label"}}),
+        )?;
+        let config = WebStreamConfig {
+            port: 8790,
+            auth_header: format!("X-Hub-Stream-{}", "a".repeat(48)),
+            hosts: BTreeMap::new(),
+            pair_device_name: None,
+        };
+        let gateway = Gateway::load(config.clone(), path.clone())?;
+        let client = |id: &str| management::PairedClient {
+            name: Some("unique PIN label".into()),
+            uuid: Some(id.into()),
+            enabled: true,
+        };
+        assert!(
+            !gateway
+                .verify_client("host", &[client("one"), client("two")])
+                .await?
+        );
+        assert!(!gateway.has_verified_client("host"));
+        assert!(gateway.verify_client("host", &[client("one")]).await?);
+        let restarted = Gateway::load(config, path)?;
+        assert!(restarted.has_verified_client("host"));
+        assert!(!restarted.verify_client("host", &[client("two")]).await?);
+        let mut renamed = client("one");
+        renamed.name = Some("renamed".into());
+        assert!(restarted.verify_client("host", &[renamed]).await?);
+        Ok(())
     }
 }

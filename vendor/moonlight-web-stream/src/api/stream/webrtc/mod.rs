@@ -673,20 +673,15 @@ pub async fn webrtc_post(
 
         async move {
             loop {
+                // Check on every iteration. Repeated requests must not keep a
+                // closed stream alive by resetting the idle timer below.
+                let state = *handler.peer_state.lock().expect("lock peer state");
+                if matches!(state, RTCPeerConnectionState::Closed) {
+                    return;
+                }
+
                 let event = select! {
-                    _ = sleep(Duration::from_secs(10)) => {
-                        let state = {
-                            *handler.peer_state.lock().expect("lock peer state")
-                        };
-
-                        // Check if the connection was closed
-                        if matches!(state, RTCPeerConnectionState::Closed) {
-                            // Close this thread -> drops receiver -> the stream will be cleaned up on the app
-                            return;
-                        }
-
-                        continue;
-                    }
+                    _ = sleep(Duration::from_secs(10)) => continue,
                     event = event_receiver.recv() => event
                 };
                 let Some(event) = event else {

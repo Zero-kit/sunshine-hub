@@ -19,7 +19,7 @@ import sys
 import tempfile
 import threading
 import time
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 
 STATIC = Path(__file__).resolve().parents[1] / "static"
@@ -93,6 +93,9 @@ class Fixture(BaseHTTPRequestHandler):
             return self.respond({"status": True, "version": "fixture", "platform": "windows",
                                  **self.server.stream_config})
         if self.path == "/api/clients/list":
+            if getattr(self.server, "client_list_failures", 0) > 0:
+                self.server.client_list_failures -= 1
+                return self.respond({}, 503)
             return self.respond({"named_certs": self.server.clients})
         if self.path == "/api/logs":
             if getattr(self.server, "stream_log_failures", 0) > 0:
@@ -125,6 +128,9 @@ class Fixture(BaseHTTPRequestHandler):
                 return
             return self.respond(b"")
         if self.path == "/api/apps/close":
+            if getattr(self.server, "close_failures", 0) > 0:
+                self.server.close_failures -= 1
+                return self.respond({}, 503)
             self.server.on_close_app()
             return self.respond({"status": True})
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -205,7 +211,8 @@ class GatewayFixture(Fixture):
             if getattr(self.server, "hold_socket", False):
                 assert not urlsplit(self.path).query
                 self.connection.settimeout(18)
-                self.connection.recv(1)
+                if not self.connection.recv(1) and getattr(self.server, "after_socket_eof", None):
+                    self.server.after_socket_eof()
             self.close_connection = True
             return
         self.respond({}, 404)
@@ -217,6 +224,8 @@ class GatewayFixture(Fixture):
             if getattr(self.server, "inspect_rtc_offer", None):
                 self.server.inspect_rtc_offer()
                 return self.respond({}, 409)
+            if getattr(self.server, "before_rtc_answer", None):
+                self.server.before_rtc_answer()
             self.server.rtc_live = True
             return self.respond(b"fixture-sdp", 201, {"Location": self.path + "/42",
                                                     "Content-Type": "application/sdp"})
@@ -568,6 +577,7 @@ def verify(binary, old_command, directory):
                 status, current = request(port, discovery, auth, tls=True)
                 off = {"mdns": False, "scan": False, "networks": ["127.0.0.1/32"], "mdns_status": "disabled",
                        "auto_networks": False, "configured_networks": ["127.0.0.1/32"],
+                       "ipv6_configured": False,
                        "scan_interface": None, "scan_interfaces": current["scan_interfaces"]}
                 assert (status, current) == (200, off)
                 assert request(port, discovery, auth, body={"mdns": False}, tls=True)[0] == 400
@@ -677,16 +687,20 @@ def verify_sunshine_setup(binary, directory):
                 assert status == 404 and b'id="player-repair" type="button" >' in page
                 host = request(port, "/api/hosts", auth)[1]["hosts"][0]
                 assert host["web_stream_configured"] and not host.get("web_stream")
+                sunshine.client_list_failures = 1
                 assert request(port, WEB_PAIR, auth, body={}, headers=remote) == (200, {"ok": True})
                 assert request(port, WEB_APPS, auth) == (200, {"apps": [
                     {"title": "Desktop", "app_id": 123}, {"title": "Fixture Game", "app_id": 456}]})
                 mappings = directory / "web-stream-hosts.json"
                 assert json.loads(mappings.read_text()) == {
-                    HOST_ID: {"gateway_id": 1, "client_id": GATEWAY_CLIENT_ID}}
+                    HOST_ID: {"gateway_id": 1, "client_name": sunshine.clients[0]["name"]}}
+                assert request(port, "/api/hosts", auth)[1]["hosts"][0]["web_stream_pairing_unverified"]
                 assert request(port, WEB_PAIR, auth, body={}) == (200, {"ok": True})
-                assert json.loads(mappings.read_text())[HOST_ID]["client_id"] == GATEWAY_CLIENT_ID
+                assert json.loads(mappings.read_text()) == {
+                    HOST_ID: {"gateway_id": 1, "client_id": GATEWAY_CLIENT_ID}}
+                assert len(sunshine.clients) == 1
                 host = request(port, "/api/hosts", auth)[1]["hosts"][0]
-                assert host["web_stream"]
+                assert host["web_stream"] and not host.get("web_stream_pairing_unverified")
                 missing_app = f"/watch/desktop/{HOST_ID}?app=999999"
                 assert request(port, missing_app, auth)[1]["code"] == "stream_app_not_found"
                 status, _, page = request(port, missing_app, auth,
@@ -790,6 +804,7 @@ def verify_management(port, auth, sunshine, discovery):
     assert not any(path == "/api/restart" for _, path, _ in sunshine.requests)
     assert request(port, force_restart, body={})[0] == 401
     assert request(port, force_restart, auth, body={}, headers={"Origin": "https://other.invalid"})[0] == 403
+    sunshine.stream_log = b"[2026-01-01 13:00:00.000]: Info: Sunshine version: fixture\n"
     assert request(port, force_restart, auth, body={}) == (200, {"ok": True})
     assert sum(path == "/api/restart" for _, path, _ in sunshine.requests) == 1
     def restart_status():
@@ -797,7 +812,8 @@ def verify_management(port, auth, sunshine, discovery):
         return next(host for host in hosts if host["id"] == HOST_ID).get("restart_status")
     assert restart_status() == "waiting"
     assert request(port, force_restart, auth, body={})[0] == 409
-    wait_for(lambda: restart_status() == "recovered", wait_seconds=8)
+    wait_for(lambda: restart_status() in ("recovered", "reachable"), wait_seconds=32)
+    assert restart_status() == "reachable"
     sunshine.on_close_app = lambda: setattr(discovery, "stream_state", b"SUNSHINE_SERVER_FREE")
     assert request(port, end_session, auth)[0] == 404
     assert request(port, end_session, auth, body={}) == (200, {"ok": True})
@@ -828,7 +844,9 @@ def verify_management(port, auth, sunshine, discovery):
     status, response = request(port, restart, auth, body={})
     assert status == 502 and response["code"] == "sunshine_restart_unconfirmed"
     assert restart_status() == "waiting"
-    wait_for(lambda: restart_status() == "reachable", wait_seconds=8)
+    # A fast restart may be visible only in the log, even if the HTTP response was lost.
+    sunshine.stream_log += b"[2026-01-01 13:00:45.000]: Info: Sunshine version: fixture\n"
+    wait_for(lambda: restart_status() == "recovered", wait_seconds=8)
 
 
 def verify_page_close(port, auth, sunshine, discovery, gateway):
@@ -846,8 +864,9 @@ def verify_page_close(port, auth, sunshine, discovery, gateway):
     assert request(port, socket_path, headers={**session, **upgrade, "Origin": "http://other.invalid"})[0] == 403
     assert request(port, socket_path, headers={**session, **upgrade}, raw_response=True)[0] == 101
 
-    def launch(app=None):
-        path = f"/watch/desktop/{HOST_ID}" + (f"?app={app}" if app is not None else "")
+    def launch(app=None, transport=None):
+        options = {key: value for key, value in {"app": app, "transport": transport}.items() if value is not None}
+        path = f"/watch/desktop/{HOST_ID}?{urlencode(options)}"
         status, headers, _ = request(port, path, headers=session, raw_response=True)
         assert status == 303
         return headers["Location"]
@@ -868,6 +887,54 @@ def verify_page_close(port, auth, sunshine, discovery, gateway):
     def host_record():
         return next(host for host in request(port, "/api/hosts", auth)[1]["hosts"] if host["id"] == HOST_ID)
 
+    def close_websocket(app, connected, completed_log, checkpoint_fails_once=False):
+        sunshine.stream_log = b"[2026-01-01 11:58:00.000]: Info: Sunshine version: fixture\n"
+        discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+        discovery.current_game = app
+        page = open_page(launch(app, "websocket"))
+        if checkpoint_fails_once:
+            sunshine.stream_log_failures = 1
+        gateway.hold_socket = True
+        try:
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as ws:
+                ws.request("GET", f"{socket_path}?hubPage={page}", headers={**session, **upgrade})
+                with ws.getresponse() as response:
+                    assert response.status == 101
+                    if checkpoint_fails_once:
+                        assert sunshine.stream_log_failures == 0
+                    leave(page, connected=connected)
+                    ws.sock.shutdown(socket.SHUT_RDWR)
+            if completed_log:
+                sunshine.stream_log += (
+                    b"[2026-01-01 11:58:01.000]: Info: New streaming session started [active sessions: 1]\n"
+                    b"[2026-01-01 11:58:02.000]: Info: CLIENT CONNECTED\n"
+                    b"[2026-01-01 11:58:03.000]: Info: CLIENT DISCONNECTED\n"
+                )
+        finally:
+            gateway.hold_socket = False
+
+    initial = ends_issued()
+    gateway_saw_socket_eof = threading.Event()
+    release_gateway_socket = threading.Event()
+
+    def hold_gateway_socket():
+        gateway_saw_socket_eof.set()
+        release_gateway_socket.wait(12)
+
+    gateway.after_socket_eof = hold_gateway_socket
+    try:
+        close_websocket(app=123, connected=True, completed_log=False)
+        assert gateway_saw_socket_eof.wait(3)
+        wait_for(lambda: host_record()["state"] == "free" and ends_issued() == initial + 1, wait_seconds=9)
+    finally:
+        release_gateway_socket.set()
+        gateway.after_socket_eof = None
+    close_websocket(app=456, connected=False, completed_log=True, checkpoint_fails_once=True)
+    wait_for(lambda: host_record()["state"] == "free" and ends_issued() == initial + 2, wait_seconds=9)
+    close_websocket(app=456, connected=False, completed_log=False)
+    wait_for(lambda: host_record().get("stream_cleanup_reason") == "activity_unconfirmed", wait_seconds=9)
+    assert ends_issued() == initial + 2 and host_record()["state"] == "busy"
+    discovery.current_game = 123
     discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
     initial = ends_issued()
     leave(open_page("/watch/stream.html?hostId=1&appId=123"))
@@ -923,6 +990,14 @@ def verify_page_close(port, auth, sunshine, discovery, gateway):
     assert request(port, capture_path, headers=http_origin)[0] == 401
     assert request(port, capture_path, headers=session) == (200, None)
     assert request(port, "/watch/hub-player-frame.js", headers=session)[0] == 200
+    rtc_offer_received = threading.Event()
+    release_rtc_answer = threading.Event()
+
+    def delay_rtc_answer():
+        rtc_offer_received.set()
+        assert release_rtc_answer.wait(5)
+
+    gateway.before_rtc_answer = delay_rtc_answer
     gateway.hold_socket = True
     try:
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as conn:
@@ -937,9 +1012,13 @@ def verify_page_close(port, auth, sunshine, discovery, gateway):
                     200, {"width": 2560, "height": 1600, "observed_at": "2026-01-01 11:59:02"}
                 )
                 rtc_path = f"/watch/api/host/stream/webrtc?hubPage={rtc_page}"
-                assert request(port, rtc_path, body={"sdp": "fixture"}, headers=session)[0] == 201
-                leave(socket_page)
-                leave(rtc_page)
+                with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=5)) as rtc:
+                    rtc.request("POST", rtc_path, body="fixture-sdp",
+                                headers={**session, "Content-Type": "application/sdp"})
+                    assert rtc_offer_received.wait(3)
+                    leave(rtc_page, connected=False)
+                release_rtc_answer.set()
+                leave(socket_page, connected=False)
                 assert gateway.rtc_stopped.wait(3)
                 assert not gateway.rtc_checked.is_set()
                 time.sleep(5.4)
@@ -947,6 +1026,8 @@ def verify_page_close(port, auth, sunshine, discovery, gateway):
                 conn.sock.shutdown(socket.SHUT_RDWR)
         assert ends_issued() == initial + 2 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
     finally:
+        release_rtc_answer.set()
+        gateway.before_rtc_answer = None
         gateway.hold_socket = False
         gateway.rtc_live = False
     wait_for(lambda: ends_issued() == initial + 3, wait_seconds=13)
@@ -985,12 +1066,56 @@ def verify_page_close(port, auth, sunshine, discovery, gateway):
     wait_for(lambda: ends_issued() == initial + 4, wait_seconds=8)
     wait_for(lambda: host_record()["state"] == "free" and "stream_cleanup" not in host_record())
 
+    # A failed WebRTC offer can leave an app running even before RTSP starts.
+    initial = ends_issued()
+    sunshine.clients[:] = [sunshine.clients[0]]
+    sunshine.stream_log = b"[2026-01-01 12:01:00.000]: Info: Sunshine version: fixture\n"
+    page = open_page(launch(app=456, transport="webrtc"))
+
+    def fail_after_launch():
+        assert discovery.stream_state == b"SUNSHINE_SERVER_FREE"
+        discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+        sunshine.stream_log += b"[2026-01-01 12:01:01.000]: Info: Executing: [fixture.exe] in [Game]\n"
+
+    gateway.inspect_rtc_offer = fail_after_launch
+    try:
+        rtc = f"/watch/api/host/stream/webrtc?hubPage={page}"
+        assert request(port, rtc, body={"sdp": "fixture"}, headers=session, raw_response=True)[0] == 409
+    finally:
+        del gateway.inspect_rtc_offer
+    leave(page, connected=False)
+    wait_for(lambda: ends_issued() == initial + 1, wait_seconds=9)
+    wait_for(lambda: host_record()["state"] == "free" and "stream_cleanup" not in host_record())
+
+    # A rejected close is retried while its log baseline still matches.
+    initial = ends_issued()
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    sunshine.close_failures = 1
+    leave(open_page(launch(app=456)))
+    wait_for(lambda: host_record().get("stream_cleanup") == "retrying", wait_seconds=9)
+    assert ends_issued() == initial + 1 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+    wait_for(lambda: ends_issued() == initial + 2, wait_seconds=7)
+    wait_for(lambda: host_record()["state"] == "free" and "stream_cleanup" not in host_record())
+
+    # A new session after an ambiguous close must be preserved.
+    initial = ends_issued()
+    discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
+    sunshine.close_failures = 1
+    leave(open_page(launch(app=456)))
+    wait_for(lambda: host_record().get("stream_cleanup") == "retrying", wait_seconds=9)
+    sunshine.stream_log += (
+        b"[2026-01-01 12:01:02.000]: Info: New streaming session started [active sessions: 1]\n"
+        b"[2026-01-01 12:01:03.000]: Info: CLIENT CONNECTED\n"
+    )
+    wait_for(lambda: host_record().get("stream_cleanup_reason") == "activity_unconfirmed", wait_seconds=7)
+    assert ends_issued() == initial + 1 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+
     # A different certificate can have the same display name as the gateway.
     discovery.stream_state = b"SUNSHINE_SERVER_BUSY"
     sunshine.clients[:] = [{**sunshine.clients[0], "uuid": "85d86d0c-7e4e-4d6c-9624-dacdfb05a039"}]
     leave(open_page(launch(app=456)))
     wait_for(lambda: host_record().get("stream_cleanup_reason") == "client_unverified", wait_seconds=8)
-    assert ends_issued() == initial + 4 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
+    assert ends_issued() == initial + 1 and discovery.stream_state == b"SUNSHINE_SERVER_BUSY"
 
 
 def verify_gateway_address_change(port, auth, gateway, mappings):
@@ -1363,10 +1488,18 @@ def verify_ipv6(binary, directory):
         return request(port, path, address="::1", headers=origin, **kwargs)
 
     with (background(DiscoveryV6(("::1", 48989), Fixture)) as discovery,
-          background(SunshineV6(("::1", 48990), Fixture)) as sunshine):
+          background(SunshineV6(("::1", 48990), Fixture)) as sunshine,
+          background(ThreadingHTTPServer(("127.0.0.1", 47989), Fixture))):
         sunshine.context = ssl_context
         with hub([binary], env, port, address="::1", check_binary=binary):
             assert send("/")[0] == 200
+            preferences = {"mdns": True, "scan": False, "auto_networks": False,
+                           "scan_interface": None, "networks": []}
+            status, saved = send("/api/discovery", body=preferences)
+            assert status == 200 and saved["mdns"] and saved["ipv6_configured"]
+            assert saved["configured_networks"] == []
+            assert send("/api/discovery", body={**preferences, "scan": True})[0] == 400
+            assert send("/api/discovery", body={"mdns": True, "scan": True})[0] == 400
             status, host = send("/api/hosts", body={"address": "[::1]", "port": discovery.server_port})
             assert status == 200 and host["ip"] == "::1", (status, host)
             assert host["connect_address"] == "[::1]:48989"
@@ -1377,8 +1510,22 @@ def verify_ipv6(binary, directory):
             assert status == 200 and pairings["pairings"][0]["id"] == PAIR_ID, pairings
 
         with hub([binary], env, port, address="::1"):
+            assert send("/api/discovery")[1]["mdns"]
             hosts = send("/api/hosts")[1]["hosts"]
             assert [host["connect_address"] for host in hosts] == ["[::1]:48989"]
+            assert send("/api/discovery", body={
+                "mdns": False, "scan": False, "networks": ["127.0.0.1/32"]
+            })[0] == 200
+            assert send("/api/scan", body={}) == (202, {"started": True})
+            wait_for(lambda: send("/api/hosts")[1]["last_scan"])
+            host = send("/api/hosts")[1]["hosts"][0]
+            assert host["ip"] == "::1" and host["online"]
+            assert send(PAIR_PATH)[0] == 200
+
+            discovery.shutdown()
+            discovery.server_close()
+            assert send("/api/scan", body={}) == (202, {"started": True})
+            wait_for(lambda: send("/api/hosts")[1]["hosts"][0]["ip"] == "127.0.0.1")
 
 
 if __name__ == "__main__":

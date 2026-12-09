@@ -18,14 +18,14 @@ public static class HubCursor {
     private const int Interval = 55;
 
     public static int Main(string[] args) {
+        FreeConsole();
         string operation = args.Length > 0 ? args[0] : "";
         bool verifying = operation == "verify" && (args.Length == 1 || args.Length == 2);
         bool starting = operation == "start" || operation == "start-clean" || verifying;
         try {
             if (operation == "stop" && (args.Length == 1 || (args.Length == 2 && args[1] == MigrationProof))) {
-                try {
-                    using (var signal = EventWaitHandle.OpenExisting(EventName)) signal.Set();
-                } catch (WaitHandleCannotBeOpenedException) { }
+                Signal(EventName);
+                Signal(LegacyEvent);
                 return 0;
             }
             if (starting) {
@@ -38,6 +38,7 @@ public static class HubCursor {
                 if (verifying && args.Length == 2 && Convert.FromBase64String(args[1]).Length > 0) watch += " " + args[1];
                 var worker = new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, watch);
                 worker.UseShellExecute = false;
+                worker.CreateNoWindow = true;
                 using (var process = Process.Start(worker)) {
                     var wait = Stopwatch.StartNew();
                     while (wait.ElapsedMilliseconds < 5000) {
@@ -69,6 +70,17 @@ public static class HubCursor {
             if (starting) return SoftFailure();
         }
         return 1;
+    }
+
+    private static bool Signal(string name) {
+        try {
+            EventWaitHandle signal;
+            if (!EventWaitHandle.TryOpenExisting(name, out signal)) return false;
+            using (signal) signal.Set();
+            return true;
+        } catch (UnauthorizedAccessException) { }
+        catch (System.Security.SecurityException) { }
+        return false;
     }
 
     private static string ResolveAppsFile(int sunshine, string encoded) {
@@ -110,11 +122,7 @@ public static class HubCursor {
 
     private static bool RemovePrevious() {
         try {
-            EventWaitHandle old;
-            if (EventWaitHandle.TryOpenExisting(LegacyEvent, out old)) {
-                old.Dispose();
-                return false;
-            }
+            if (Signal(LegacyEvent)) return false;
             string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "@DIR@");
             string ownFolder = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName);
             if (!String.Equals(folder, ownFolder, StringComparison.OrdinalIgnoreCase) || IsRedirected(folder)) return false;
@@ -204,11 +212,18 @@ public static class HubCursor {
                 string last = null, candidate = null;
                 IntPtr lastWindow = IntPtr.Zero, candidateWindow = IntPtr.Zero;
                 long sent = 0, nextParentCheck = 0;
+                long nextLegacyCheck = 0;
                 while (!signal.WaitOne(0)) {
                     long now = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
                     if (sunshine != 0 && now >= nextParentCheck) {
                         if (!IsSunshineRunning(sunshine)) break;
                         nextParentCheck = now + 1500;
+                    }
+                    // Sunshine launches detached hooks after the installer returns.
+                    // Let any retained legacy worker exit as soon as the new one reports.
+                    if (verified && now >= nextLegacyCheck) {
+                        Signal(LegacyEvent);
+                        nextLegacyCheck = now + 500;
                     }
                     IntPtr foreground;
                     string mode = Mode(out foreground);
@@ -267,6 +282,9 @@ public static class HubCursor {
     private static extern bool Process32Next(IntPtr snapshot, ref ProcessEntry entry);
     [DllImport("kernel32.dll")]
     private static extern bool CloseHandle(IntPtr handle);
+
+    [DllImport("kernel32.dll")]
+    private static extern bool FreeConsole();
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint access, bool inherit, int processId);

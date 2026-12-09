@@ -13,9 +13,11 @@ export function bindDiscoverySettings(scheduleHosts) {
   const discoveryFields = discoveryForm.querySelector("fieldset");
   const scanInterface = discoveryForm.elements.scan_interface;
   let discoveryLookup = null;
+  let ipv6Configured = false;
   discoverySettings.querySelector(".dismiss").addEventListener("click", () => discoverySettings.close());
 
   function paintDiscoveryFields(settings) {
+    ipv6Configured = settings.ipv6_configured;
     discoveryForm.elements.mdns.checked = settings.mdns;
     discoveryForm.elements.scan.checked = settings.scan;
     discoveryForm.elements.auto_networks.checked = settings.auto_networks;
@@ -75,7 +77,7 @@ export function bindDiscoverySettings(scheduleHosts) {
     const auto_networks = discoveryForm.elements.auto_networks.checked;
     const scan_interface = scanInterface.value || null;
     const networks = discoveryForm.elements.networks.value.split(/[\n,，、]+/).map((entry) => entry.trim()).filter(Boolean);
-    if (!auto_networks && !networks.length) {
+    if (!auto_networks && !networks.length && (scan || !ipv6Configured)) {
       byId("discovery-manual").open = true;
       discoveryForm.elements.networks.focus();
       updateMessage(discoveryForm, "填写扫描范围，或开启自动识别。", "error");

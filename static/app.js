@@ -286,8 +286,10 @@ watchAppsDialog.addEventListener("close", () => {
 
 function openEnableWatch(host) {
   enableWatchHost = host;
+  byId("enable-watch-title").textContent = host.web_stream ? "修复网页串流配对" : "启用网页串流";
+  enableWatchSubmit.textContent = host.web_stream ? "修复配对" : "开始配对";
   byId("enable-watch-guide").textContent = host.web_stream_configured
-    ? "Hub 会为「" + host.name + "」发起配对并自动提交 PIN。"
+    ? "Hub 会验证「" + host.name + "」的配对信息，并在需要时自动提交新的 PIN。"
     : "此 Hub 尚未配置网页串流网关。部署完成后，在这里为「" + host.name + "」开始配对。";
   byId("enable-watch-help").hidden = !!host.web_stream_configured;
   enableWatchSubmit.hidden = !host.web_stream_configured;
@@ -307,7 +309,8 @@ enableWatchForm.addEventListener("submit", async (event) => {
   try {
     await pairWebStream(host.id);
     enableWatchDialog.close();
-    showFeedback("「" + host.name + "」已启用网页串流。");
+    showFeedback(host.web_stream ? "已更新「" + host.name + "」的网页串流配对。"
+      : "「" + host.name + "」已启用网页串流。");
     scheduleHosts(0, true);
   } catch (error) {
     updateMessage(enableWatchForm, error.message, "error");
@@ -441,7 +444,9 @@ function updateCard(card, host) {
   watch.hidden = !host.online || !host.web_stream;
   if (!watch.hidden) paintWatch(watch, host);
   const enableWatch = card.querySelector(".action-enable-watch");
-  enableWatch.hidden = !host.online || !host.pairing_configured || !!host.web_stream;
+  const repairWatch = host.web_stream_pairing_unverified;
+  enableWatch.hidden = !host.online || !host.pairing_configured || (host.web_stream && !repairWatch);
+  enableWatch.textContent = repairWatch ? "修复网页串流配对" : "启用网页串流";
   const settingsLabel = host.pairing_configured ? "管理 Sunshine"
     : host.setup_status === "required" ? "初始化 Sunshine" : "连接 Sunshine";
   if (settings.textContent !== settingsLabel) settings.textContent = settingsLabel;

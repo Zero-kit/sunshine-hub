@@ -2,7 +2,7 @@ import { mountDropdowns } from "/dropdown.js";
 import { escapeInput, shortcutInput, shortcutRoute } from "./hub-shortcuts.js";
 import { automaticCursorState, desktopPointer, gameMouse } from "./hub-game-mouse.js";
 import { networkSampler } from "./hub-network.js";
-import { coverSize, fittedVideoRect, videoAspect } from "./hub-player-frame.js";
+import { fittedVideoRect, videoAspect } from "./hub-player-frame.js";
 
 const element = (id) => document.getElementById(id);
 const controls = element("hub-player-controls");
@@ -57,9 +57,7 @@ const debugLines = [];
 let connectionDeadline;
 let startupPolling;
 let networkTimer;
-let streamCapture;
 let getGatewayVideoRect;
-let captureFitAspect;
 let game;
 let videoDecodeUnavailable = false;
 let mouseStatusTimer;
@@ -606,6 +604,7 @@ function setVideoFit(fit) {
   for (const button of videoFitButtons) {
     button.setAttribute("aria-pressed", String(button.dataset.videoFit === fit));
   }
+  syncVideoFit();
   updateCursor();
 }
 for (const button of videoFitButtons) {
@@ -725,33 +724,19 @@ retryH264.addEventListener("click", () => {
 });
 controls.addEventListener("focusin", releaseInput);
 
-function syncCaptureFit() {
-  if (!streamCapture || !getGatewayVideoRect) return;
+function syncVideoFit() {
   const media = streamRoot.querySelector(".video-stream");
-  if (!media) return;
-  const aspect = videoAspect(media, getGatewayVideoRect);
-  if (aspect === captureFitAspect) return;
-  captureFitAspect = aspect;
-  const [width, height] = coverSize(aspect, streamCapture);
-  streamRoot.style.setProperty("--player-cover-width", `${width}%`);
-  streamRoot.style.setProperty("--player-cover-height", `${height}%`);
-}
-
-async function loadCaptureSize(retry = true) {
-  if (!trackedPage) return;
-  try {
-    const response = await fetch("/watch/capture?hubPage=" + streamPage, { cache: "no-store" });
-    if (!response.ok) return;
-    const capture = await response.json();
-    if (!streamReady) return;
-    if (capture?.width > 0 && capture.height > 0) {
-      streamCapture = capture;
-      syncCaptureFit();
-    } else if (retry) {
-      // A gateway can finish setting up the player before Sunshine logs its capture size.
-      setTimeout(() => { if (streamReady) loadCaptureSize(false); }, 900);
-    }
-  } catch {}
+  const aspect = media && getGatewayVideoRect ? videoAspect(media, getGatewayVideoRect) : 0;
+  streamRoot.toggleAttribute("data-frame-sized", aspect > 0);
+  if (!(aspect > 0)) {
+    streamRoot.style.removeProperty("--player-frame-width");
+    streamRoot.style.removeProperty("--player-frame-height");
+    return;
+  }
+  const viewport = streamRoot.getBoundingClientRect();
+  const frame = fittedVideoRect(viewport, aspect, document.body.dataset.videoFit === "cover");
+  streamRoot.style.setProperty("--player-frame-width", `${frame.width}px`);
+  streamRoot.style.setProperty("--player-frame-height", `${frame.height}px`);
 }
 
 // Reflect the gateway's connection events in the Hub controls.
@@ -760,8 +745,8 @@ function paint(state, message, help) {
   if (streamReady && !viewedStream) {
     viewedStream = true;
     reportStreamPage("touch");
-    loadCaptureSize();
   }
+  if (streamReady) syncVideoFit();
   document.body.dataset.playerState = state;
   element("player-wait").hidden = streamReady;
   const status = element("player-status");
@@ -854,7 +839,7 @@ function bindPlayer() {
         ? fittedVideoRect(media.getBoundingClientRect(), aspect, document.body.dataset.videoFit === "cover")
         : getContainedRect();
     };
-    syncCaptureFit();
+    syncVideoFit();
     // Register after the gateway's own lock listener so its desktop-mode reset
     // runs before we restore the selected Hub mode.
     game ??= gameMouse({
@@ -874,16 +859,11 @@ function bindPlayer() {
   }
   followNativeModal();
 }
-streamRoot.addEventListener("loadedmetadata", syncCaptureFit, true);
-streamRoot.addEventListener("resize", syncCaptureFit, true);
-new MutationObserver((records) => {
-  if (!streamCapture) return;
-  if (records.some((record) => record.type === "childList" ||
-      record.target.getAttribute(record.attributeName) !== record.oldValue)) {
-    syncCaptureFit();
-  }
-}).observe(streamRoot, {
-  childList: true, subtree: true, attributeOldValue: true, attributeFilter: ["width", "height"],
+streamRoot.addEventListener("loadedmetadata", syncVideoFit, true);
+streamRoot.addEventListener("resize", syncVideoFit, true);
+new ResizeObserver(syncVideoFit).observe(streamRoot);
+new MutationObserver(syncVideoFit).observe(streamRoot, {
+  childList: true, subtree: true, attributeFilter: ["width", "height"],
 });
 new MutationObserver(bindPlayer).observe(upstreamModal, { childList: true, subtree: true, characterData: true });
 new MutationObserver(bindPlayer).observe(overlay, { attributes: true, attributeFilter: ["class"] });
@@ -898,7 +878,8 @@ function reportStreamPage(action) {
   if (!trackedPage) return;
   const path = "/api/stream-pages/" + action;
   const keepalive = action === "leave";
-  const body = JSON.stringify({ page: streamPage, connected: viewedStream });
+  const connected = viewedStream || document.body.dataset.streamConfirmed === "true";
+  const body = JSON.stringify({ page: streamPage, connected });
   if (keepalive && navigator.sendBeacon?.(path, new Blob([body], { type: "application/json" }))) return;
   fetch(path, {
     method: "POST",
@@ -912,10 +893,13 @@ if (trackedPage) {
   const touch = () => reportStreamPage("touch");
   const touchWhenVisible = () => { if (!document.hidden) touch(); };
   const keepPage = setInterval(touch, 30_000);
+  document.addEventListener("hub-stream-confirmed", touch);
+  if (document.body.dataset.streamConfirmed === "true") touch();
   window.addEventListener("online", touch);
   document.addEventListener("visibilitychange", touchWhenVisible);
   window.addEventListener("pagehide", () => {
     clearInterval(keepPage);
+    document.removeEventListener("hub-stream-confirmed", touch);
     window.removeEventListener("online", touch);
     document.removeEventListener("visibilitychange", touchWhenVisible);
     reportStreamPage("leave");

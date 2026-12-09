@@ -28,6 +28,7 @@ const STATE_PARENT: &str = "C:\\Users\\Public\\Documents";
 const LEGACY_PROBE_VERSION: &str = "hub-cursor-v1";
 const NATIVE_PROBE_VERSION: &str = "hub-cursor-v2";
 const NATIVE_EXECUTABLE: &str = "cursor-v2.exe";
+const WINDOWS_CONSOLE_REVISION: u8 = 1;
 #[derive(Clone, Deserialize, Serialize)]
 struct Settings {
     key: [u8; 32],
@@ -47,6 +48,8 @@ struct Settings {
     setup_attempt: u64,
     #[serde(default)]
     probe_version: String,
+    #[serde(default)]
+    console_revision: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     legacy_attempt: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -350,7 +353,15 @@ impl AutomaticMouse {
                 setting.windowless = false;
                 setting.setup_failed = false;
                 setting.setup_attempt = 0;
+            } else if setting.probe_version == NATIVE_PROBE_VERSION
+                && setting.console_revision < WINDOWS_CONSOLE_REVISION
+            {
+                // Rebuild the installed launcher the next time Sunshine starts an app.
+                setting.windowless = false;
+                setting.setup_failed = false;
+                setting.setup_attempt += 1;
             }
+            setting.console_revision = WINDOWS_CONSOLE_REVISION;
         }
         Ok(Self {
             state: Mutex::new(State {
@@ -849,6 +860,7 @@ fn settings(key: [u8; 32]) -> Settings {
         setup_failed: false,
         setup_attempt: 0,
         probe_version: NATIVE_PROBE_VERSION.into(),
+        console_revision: WINDOWS_CONSOLE_REVISION,
         legacy_attempt: None,
         cleanup_apps_file: None,
         previous_bootstraps: Vec::new(),
@@ -883,6 +895,34 @@ mod tests {
         assert_eq!(
             restored.state.lock().unwrap().settings["desktop"].key,
             [1; 32]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_installed_probe_rebuilds_once_for_the_new_console_lifecycle() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("automatic-mouse.json");
+        let mut old = settings([3; 32]);
+        old.installed = true;
+        old.windowless = true;
+        old.console_revision = 0;
+        config::persist(path.clone(), BTreeMap::from([("desktop", old)]))
+            .await
+            .unwrap();
+
+        let mouse = AutomaticMouse::load(path.clone()).unwrap();
+        let upgraded = mouse.state.lock().unwrap().settings["desktop"].clone();
+        assert!(!upgraded.windowless);
+        assert_eq!(upgraded.setup_attempt, 1);
+        assert_eq!(upgraded.console_revision, WINDOWS_CONSOLE_REVISION);
+
+        config::persist(path.clone(), BTreeMap::from([("desktop", upgraded)]))
+            .await
+            .unwrap();
+        let restarted = AutomaticMouse::load(path).unwrap();
+        assert_eq!(
+            restarted.state.lock().unwrap().settings["desktop"].setup_attempt,
+            1
         );
     }
 

@@ -16,6 +16,8 @@ const BOOTSTRAP_PREFIX: &str = concat!(
 );
 const FIRST_BOOTSTRAP: &str = "b7ce2c62bedcfb280e086ef86d17f4a2d8a84b222913d7ec8be77b98a4582742";
 const LEGACY_BOOTSTRAP: &str = "004938ad1aa7215bb73fd5a383738eea5c119f386e13114bd513aac8c975c7f8";
+const PREVIOUS_NATIVE_BOOTSTRAP: &str =
+    "af5e2d40994b8399b1ee2b3b7e0b1d5487abf9ed26b2e0a50a10a80501ee1703";
 // SHA-256 of the released Windows probe templates, before inserting their key and tag.
 const RELEASED_PROBES: &[&str] = &[
     "059f4e6f7a48192a04e248b6db6e5f6cfa6dc9c268d35f5dee3542b0094ce04d",
@@ -112,6 +114,7 @@ impl NativeCommands {
                     || start == self.start_cleanup
                     || start == self.bootstrap
                     || setting.owns_bootstrap(start)
+                    || setting.owns_previous_native_bootstrap(start)
             })
     }
 
@@ -201,6 +204,62 @@ impl Settings {
                 .replace("if ($true -or ", "if (@REBUILD@ -or ");
             hex::encode(Sha256::digest(normalized.as_bytes())) == LEGACY_BOOTSTRAP
         })
+    }
+
+    fn owns_previous_native_bootstrap(&self, command: &str) -> bool {
+        let Some(encoded) = command
+            .strip_prefix(BOOTSTRAP_PREFIX)
+            .and_then(|command| command.strip_suffix("'))))\""))
+        else {
+            return false;
+        };
+        let Some(script) = STANDARD
+            .decode(encoded)
+            .ok()
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+        else {
+            return false;
+        };
+        let Some(attempt) = script.lines().find_map(|line| {
+            line.strip_prefix("$ready = Join-Path $state 'hub-cursor-v2-")?
+                .split_once("-ready_")?
+                .0
+                .parse::<u64>()
+                .ok()
+        }) else {
+            return false;
+        };
+        let Some(apps_file) = script.lines().find_map(|line| {
+            let value = line.strip_prefix("$apps = '")?.strip_suffix('\'')?;
+            STANDARD.decode(value).ok().map(|_| line)
+        }) else {
+            return false;
+        };
+        let key = &self.key;
+        let normalized = script
+            .replace(
+                &format!("$state = '{}'", state_directory(key)),
+                "$state = '@STATE@'",
+            )
+            .replace(apps_file, "$apps = '@APPS_FILE@'")
+            .replace(&native_folder(key), "@DIR@")
+            .replace(&ready_file(key, NATIVE_PROBE_VERSION), "@READY@")
+            .replace(&ready_file(key, LEGACY_PROBE_VERSION), "@LEGACY_READY@")
+            .replace(&fault_file(key), "@FAULT@")
+            .replace(
+                &signed_setup_file(key, &format!("hub-cursor-v2-{attempt}-ready")),
+                "@SETUP_READY@",
+            )
+            .replace(
+                &signed_setup_file(key, &format!("hub-cursor-v2-{attempt}-failed")),
+                "@SETUP_FAILED@",
+            )
+            .replace(&sign(key, "hub-cursor-v2-cleanup"), "@MIGRATION_PROOF@")
+            .replace(&STANDARD.encode(key), "@KEY@")
+            .replace(&hex::encode(&key[..8]), "@TAG@")
+            .replace("if ($false -or ", "if (@REBUILD@ -or ")
+            .replace("if ($true -or ", "if (@REBUILD@ -or ");
+        hex::encode(Sha256::digest(normalized.as_bytes())) == PREVIOUS_NATIVE_BOOTSTRAP
     }
 
     pub(super) fn remember_bootstrap(&mut self) {
