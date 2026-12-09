@@ -58,6 +58,7 @@ let connectionDeadline;
 let startupPolling;
 let networkTimer;
 let getGatewayVideoRect;
+let captureAspect;
 let game;
 let videoDecodeUnavailable = false;
 let mouseStatusTimer;
@@ -734,9 +735,31 @@ function syncVideoFit() {
     return;
   }
   const viewport = streamRoot.getBoundingClientRect();
-  const frame = fittedVideoRect(viewport, aspect, document.body.dataset.videoFit === "cover");
+  const frame = fittedVideoRect(viewport, aspect, document.body.dataset.videoFit === "cover", captureAspect);
   streamRoot.style.setProperty("--player-frame-width", `${frame.width}px`);
   streamRoot.style.setProperty("--player-frame-height", `${frame.height}px`);
+}
+
+async function loadCaptureAspect() {
+  if (!trackedPage) return;
+  for (const delay of [0, 900, 1800]) {
+    if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
+    if (!streamReady) return;
+    try {
+      const response = await fetch(`/watch/capture?hubPage=${streamPage}`, { cache: "no-store" });
+      if (!response.ok) return;
+      const capture = await response.json();
+      if (!streamReady) return;
+      if (capture?.width > 0 && capture.height > 0) {
+        captureAspect = capture.width / capture.height;
+        syncVideoFit();
+        updateCursor();
+        return;
+      }
+    } catch {
+      // Keep fitting the encoded frame while capture dimensions are unavailable.
+    }
+  }
 }
 
 // Reflect the gateway's connection events in the Hub controls.
@@ -745,6 +768,7 @@ function paint(state, message, help) {
   if (streamReady && !viewedStream) {
     viewedStream = true;
     reportStreamPage("touch");
+    loadCaptureAspect();
   }
   if (streamReady) syncVideoFit();
   document.body.dataset.playerState = state;

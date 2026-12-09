@@ -7,10 +7,11 @@ export function videoAspect(media, fallback) {
   return rect.width > 0 && rect.height > 0 ? rect.width / rect.height : 0;
 }
 
-export function fittedVideoRect(box, aspect, cover) {
-  const widthAtBoxHeight = box.height * aspect;
-  const useBoxWidth = cover ? widthAtBoxHeight < box.width : widthAtBoxHeight > box.width;
-  const width = useBoxWidth ? box.width : widthAtBoxHeight;
-  const height = useBoxWidth ? box.width / aspect : box.height;
+export function fittedVideoRect(box, aspect, cover, captureAspect = aspect) {
+  const captureWidthAtBoxHeight = box.height * captureAspect;
+  const captureWidth = cover ? Math.max(box.width, captureWidthAtBoxHeight) : Math.min(box.width, captureWidthAtBoxHeight);
+  // Sunshine centers the capture inside the frame. Return the full frame for input mapping.
+  const width = captureWidth / Math.min(1, captureAspect / aspect);
+  const height = width / aspect;
   return new DOMRect(box.x + (box.width - width) / 2, box.y + (box.height - height) / 2, width, height);
 }
