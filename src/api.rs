@@ -4,7 +4,6 @@ mod watch;
 
 use crate::{
     access::{self, Access, AccountUpdate, SignIn},
-    automatic_mouse::AutomaticMouse,
     config::{self, Settings},
     discovery::Discovery,
     pairing::Pairing,
@@ -106,7 +105,6 @@ pub struct App {
     discovery_settings_lock: Mutex<()>,
     stream_pages: StreamPages,
     restarts: Mutex<HashMap<String, (RestartStatus, Instant)>>,
-    automatic_mouse: AutomaticMouse,
     access: Option<Access>,
     tls: bool,
 }
@@ -139,7 +137,6 @@ impl App {
             .map(|config| web_stream::Gateway::load(config, settings.web_stream_file()))
             .transpose()?;
         let pairing = Arc::new(Pairing::load(&settings.config, settings.pairing_file())?);
-        let automatic_mouse = AutomaticMouse::load(settings.automatic_mouse_file())?;
         let stream_pages = if gateway.is_some() {
             StreamPages::load(settings.stream_pages_file())
         } else {
@@ -162,7 +159,6 @@ impl App {
             discovery_settings_lock: Mutex::new(()),
             stream_pages,
             restarts: Mutex::default(),
-            automatic_mouse,
             access,
             tls,
         });

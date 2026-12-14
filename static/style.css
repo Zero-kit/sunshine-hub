@@ -195,14 +195,7 @@ dialog select { appearance: none; padding-right: 30px; background-image: linear-
 #manage-app-form small { color: var(--muted); font-size: .82rem; }
 .manager h3 { font-size: .95rem; }
 #manage-streaming { display: grid; gap: 12px; }
-.manage-setting, .manage-advanced, .manage-session { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
-.manage-setting { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
-.manage-setting p { margin-top: 4px; }
-.manage-setting-actions { display: flex; align-items: center; flex: none; gap: 8px; }
-.manage-switch { width: 40px; height: 24px; min-height: 24px; padding: 0; flex: none; border-radius: 999px; background: var(--panel-deep); border-color: var(--input-line); }
-.manage-switch::before { content: ""; display: block; margin-left: 3px; width: 16px; height: 16px; border-radius: 50%; background: var(--muted); }
-.manage-switch[aria-checked="true"] { background: var(--accent); border-color: var(--accent); }
-.manage-switch[aria-checked="true"]::before { transform: translateX(16px); background: var(--accent-text); }
+.manage-advanced, .manage-session { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
 .manage-advanced summary { cursor: pointer; font-size: .9rem; font-weight: 600; }
 .manage-advanced form { margin-top: 14px; }
 .manage-codecs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }

@@ -122,7 +122,6 @@ impl Settings {
             settings.path.clone(),
             settings.hosts_file(),
             settings.pairing_file(),
-            settings.automatic_mouse_file(),
             settings.web_stream_file(),
             settings.stream_pages_file(),
             settings.gateway_state_file(),
@@ -144,10 +143,6 @@ impl Settings {
 
     pub fn pairing_file(&self) -> PathBuf {
         sibling(&self.path, "pairing-settings.json")
-    }
-
-    pub fn automatic_mouse_file(&self) -> PathBuf {
-        sibling(&self.path, "automatic-mouse.json")
     }
 
     pub fn web_stream_file(&self) -> PathBuf {

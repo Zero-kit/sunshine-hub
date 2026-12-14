@@ -251,21 +251,6 @@ pub async fn stream_log_evidence(
     })
 }
 
-pub async fn idle_desktop_session(pairing: &Pairing, host: &PublicHost) -> ApiResult<bool> {
-    let bytes = pairing.management_log(host).await?;
-    let log = complete_stream_log(&bytes)?;
-    let checkpoint = log.lines().rev().find(|line| {
-        matches!(
-            stream_log_event(line),
-            Some(StreamLogEvent::ServerStarted | StreamLogEvent::AppStarted)
-        )
-    });
-    Ok(checkpoint.is_some_and(|line| {
-        line.ends_with("]: Info: Executing [Desktop]")
-            && stream_log_activity(log, line, false) == StreamActivity::Idle
-    }))
-}
-
 fn complete_stream_log(log: &[u8]) -> ApiResult<&str> {
     let text = std::str::from_utf8(log).map_err(|_| ApiError::upstream("Sunshine 日志编码无效"))?;
     if !text.ends_with('\n') {

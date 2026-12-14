@@ -138,16 +138,7 @@ pub(super) async fn route(
                     Ok(settings) => web_stream::host_platform(settings["platform"].as_str()),
                     Err(_) => "unknown",
                 };
-                return Ok(ok(json!({"name": host.hostname, "platform": platform,
-                        "automatic_mouse": app.automatic_mouse.status(&id)})));
-            }
-            "/watch/cursor-state" => {
-                let id = web_stream::query_value(request.uri().query(), "hostId")
-                    .and_then(|id| id.parse().ok())
-                    .and_then(|id| gateway.host_id(id))
-                    .ok_or_else(missing)?;
-                let host = discovery.get(&id).ok_or_else(missing)?;
-                return Ok(ok(app.automatic_mouse.poll(&app.pairing, &host).await));
+                return Ok(ok(json!({"name": host.hostname, "platform": platform})));
             }
             "/watch/capture" => {
                 let page = web_stream::query_value(request.uri().query(), "hubPage")
@@ -177,9 +168,6 @@ pub(super) async fn route(
                 .await
                 .ok_or_else(missing)?;
             let guard = app.host_lock(&host).lock_owned().await;
-            if let Err(error) = app.recover_desktop_probe(&discovery, &host, &page).await {
-                eprintln!("恢复 Desktop 自动鼠标失败：{error}");
-            }
             let transport = app
                 .stream_pages
                 .attach_transport(&page)
@@ -282,17 +270,6 @@ async fn launch(
         );
     }
     let selected = gateway.select_app(&host, &options).await?;
-    if app.automatic_mouse.enabled(&host.id)
-        && discovery.confirmed_state(&host).await.as_deref() == Some("free")
-    {
-        if let Err(error) = app
-            .automatic_mouse
-            .prepare_app(&app.pairing, &host, &selected.title)
-            .await
-        {
-            eprintln!("无法为网页串流准备自动鼠标：{error}");
-        }
-    }
     let log_checkpoint = tokio::time::timeout(
         Duration::from_secs(2),
         management::stream_log_checkpoint(&app.pairing, &host),
@@ -346,64 +323,6 @@ enum CleanupDecision {
 }
 
 impl App {
-    async fn recover_desktop_probe(
-        &self,
-        discovery: &Arc<Discovery>,
-        host_id: &str,
-        page: &str,
-    ) -> ApiResult<()> {
-        if !self.automatic_mouse.enabled(host_id) {
-            return Ok(());
-        }
-        let (Some(gateway), Some(host), Some(target)) = (
-            self.gateway.as_ref(),
-            discovery.get(host_id),
-            self.stream_pages.take_mouse_recovery_target(page).await,
-        ) else {
-            return Ok(());
-        };
-        let app_id = target.app;
-        let desktop = tokio::time::timeout(Duration::from_secs(3), async {
-            let running = Some(u64::from(app_id));
-            if app_id == 0 || discovery.running_app(&host).await != running {
-                return Ok(None);
-            }
-            let desktop = gateway
-                .select_app(&host, &web_stream::LaunchOptions::from_query(None)?)
-                .await?;
-            if desktop.app_id != app_id
-                || !self
-                    .automatic_mouse
-                    .empty_desktop_missing_probe(&self.pairing, &host, &desktop.title)
-                    .await?
-                || !management::idle_desktop_session(&self.pairing, &host).await?
-                || discovery.running_app(&host).await != running
-            {
-                return Ok(None);
-            }
-            Ok::<_, ApiError>(Some(desktop))
-        })
-        .await
-        .unwrap_or(Ok(None))?;
-        let Some(desktop) = desktop else {
-            return Ok(());
-        };
-        // Sunshine has no conditional close API. Only recycle a blank Desktop
-        // after checking that its latest streaming cycle has fully disconnected.
-        management::end_session(&self.pairing, &host).await?;
-        if discovery
-            .wait_for_idle(&host.id, Duration::from_secs(3))
-            .await
-            .as_deref()
-            == Some("free")
-        {
-            self.automatic_mouse
-                .prepare_app(&self.pairing, &host, &desktop.title)
-                .await?;
-        }
-        Ok(())
-    }
-
     pub(super) fn start_stream_cleanup(self: &Arc<Self>) {
         let app = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -472,9 +391,7 @@ impl App {
             CleanupDecision::Retry(reason) | CleanupDecision::Retain(reason) => {
                 self.stream_pages.finish_cleanup(&target.host).await;
                 // Refresh first so an old "free" record cannot clear the retention reason.
-                if discovery.refresh_host(&host).await.as_deref() == Some("free") {
-                    self.finish_idle_mouse_setup(&host).await;
-                }
+                discovery.refresh_host(&host).await;
                 self.stream_pages.retain_session(&target.host, reason);
                 return;
             }
@@ -505,34 +422,8 @@ impl App {
         // Sunshine can accept the close before its serverinfo changes to free.
         let host_id = target.host.clone();
         tokio::spawn(async move {
-            if discovery
-                .wait_for_idle(&host_id, CONFIRM_CLOSE_WAIT)
-                .await
-                .as_deref()
-                == Some("free")
-            {
-                self.finish_mouse_setup(&discovery, &host).await;
-            }
+            discovery.wait_for_idle(&host_id, CONFIRM_CLOSE_WAIT).await;
         });
-    }
-
-    async fn finish_mouse_setup(&self, discovery: &Discovery, host: &PublicHost) {
-        if !self.automatic_mouse.setup_pending(&host.id) {
-            return;
-        }
-        let _guard = self.host_lock(&host.id).lock_owned().await;
-        // Older Sunshine builds reload their active session when saving app commands.
-        if discovery.confirmed_state(host).await.as_deref() != Some("free") {
-            return;
-        }
-        self.finish_idle_mouse_setup(host).await;
-    }
-
-    // The caller holds the host lock and has confirmed that Sunshine is idle.
-    pub(super) async fn finish_idle_mouse_setup(&self, host: &PublicHost) {
-        if let Err(error) = self.automatic_mouse.finish_setup(&self.pairing, host).await {
-            eprintln!("切换到无窗口自动鼠标失败：{error}");
-        }
     }
 
     async fn cleanup_decision(

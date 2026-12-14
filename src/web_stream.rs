@@ -234,8 +234,7 @@ impl LaunchOptions {
 
 pub struct StreamApp {
     gateway_host: u32,
-    pub app_id: u32,
-    pub title: String,
+    app_id: u32,
 }
 
 impl StreamApp {
@@ -368,14 +367,9 @@ impl WebStreamConfig {
             .as_u64()
             .and_then(|id| u32::try_from(id).ok())
             .ok_or_else(gateway_unavailable)?;
-        let title = app["title"]
-            .as_str()
-            .ok_or_else(gateway_unavailable)?
-            .to_owned();
         Ok(StreamApp {
             gateway_host,
             app_id,
-            title,
         })
     }
 

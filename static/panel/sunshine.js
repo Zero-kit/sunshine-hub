@@ -15,9 +15,6 @@ export function bindSunshineManagement({
   const manageAdvanced = byId("manage-advanced");
   const endSessionButton = byId("manage-end-session");
   const endSessionStatus = byId("manage-end-session-status");
-  const autoMouseSettings = byId("manage-auto-mouse");
-  const autoMouseToggle = byId("manage-auto-mouse-toggle");
-  const autoMouseRetry = byId("manage-auto-mouse-retry");
   const manageReload = byId("manage-reload");
   const forceRestart = byId("manage-force-restart");
   const appMenu = byId("manage-app-menu");
@@ -77,12 +74,11 @@ export function bindSunshineManagement({
     if (restartStatus.textContent !== restartText) restartStatus.textContent = restartText;
     restartStatus.hidden = !restartText;
     byId("manage-restart-notice").hidden = !pendingRestarts.has(host.id);
-    if (session.autoMouseEnabled !== undefined) paintAutoMouseSettings(session);
   }
 
   async function openManagement(host, { viewSession = false } = {}) {
     const path = "/api/hosts/" + encodeURIComponent(host.id);
-    const session = { host, path: path + "/manage/", autoMousePath: path + "/automatic-mouse" };
+    const session = { host, path: path + "/manage/" };
     managing = session;
     manageAdvanced.open = false;
     paintMessage(byId("manage-remove-feedback"), "");
@@ -181,7 +177,6 @@ export function bindSunshineManagement({
     byId("manage-apps").hidden = true;
     manageStreaming.hidden = panel !== "streaming";
     manageAdvanced.hidden = true;
-    autoMouseSettings.hidden = true;
     forceRestart.hidden = true;
     paintMessage(byId("manage-app-feedback"), "");
     updateMessage(manageStreamForm, "");
@@ -218,58 +213,8 @@ export function bindSunshineManagement({
       session.streamingValues = values;
       manageSaveStreaming.disabled = true;
       manageAdvanced.hidden = false;
-      autoMouseSettings.hidden = !session.host.web_stream;
-      if (!autoMouseSettings.hidden) {
-        session.autoMouseEnabled = undefined;
-        autoMouseToggle.disabled = true;
-        autoMouseRetry.hidden = true;
-        byId("manage-auto-mouse-status").textContent = "正在读取自动鼠标…";
-        const status = await api(session.autoMousePath);
-        if (managing === session) {
-          session.autoMouseEnabled = status.enabled;
-          session.autoMouseWindowless = status.windowless;
-          session.autoMouseFailed = status.setup_failed;
-          paintAutoMouseSettings(session);
-        }
-      }
     }
   }
-
-  function paintAutoMouseSettings(session) {
-    const { host, autoMouseEnabled: enabled } = session;
-    const locked = !host.online || host.state === "busy";
-    autoMouseToggle.setAttribute("aria-checked", String(enabled));
-    autoMouseToggle.disabled = locked;
-    autoMouseRetry.hidden = !enabled || !session.autoMouseFailed;
-    autoMouseRetry.disabled = locked;
-    const text = enabled && session.autoMouseFailed
-      ? (host.state === "busy" ? "探针准备失败。可手动切换鼠标，会话结束后可重试。"
-        : "探针准备失败。串流可正常使用，重试后会在下次串流时重新准备。")
-      : host.state === "busy" ? "会话结束后可更改。"
-      : enabled ? (session.autoMouseWindowless ? "进入游戏和返回桌面时自动切换鼠标。"
-        : "首次串流会准备无窗口探针，可能短暂闪一下。")
-      : "自动切换游戏鼠标和桌面鼠标。";
-    const help = byId("manage-auto-mouse-status");
-    if (help.textContent !== text) help.textContent = text;
-  }
-
-  function configureAutoMouse(retry = false) {
-    const session = managing;
-    if (!session) return;
-    return manageOperation(session, "正在配置自动鼠标…", async () => {
-      const status = await api(session.autoMousePath, { enabled: retry || !session.autoMouseEnabled, retry });
-      if (managing !== session) return;
-      session.autoMouseEnabled = status.enabled;
-      session.autoMouseWindowless = status.windowless;
-      session.autoMouseFailed = status.setup_failed;
-      paintAutoMouseSettings(session);
-      if (status.setup_failed) manageMessage("探针准备失败，仍可正常串流。", "error");
-      else manageMessage(retry ? "下次串流时将重新准备探针。"
-        : status.enabled ? "自动鼠标已启用。" : "自动鼠标已关闭。", "success");
-    });
-  }
-  autoMouseToggle.addEventListener("click", () => configureAutoMouse());
-  autoMouseRetry.addEventListener("click", () => configureAutoMouse(true));
 
   byId("manage-apps-tab").addEventListener("click", () => selectManagePanel("apps"));
   byId("manage-streaming-tab").addEventListener("click", () => selectManagePanel("streaming"));

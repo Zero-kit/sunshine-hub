@@ -1,6 +1,5 @@
 mod access;
 mod api;
-mod automatic_mouse;
 mod config;
 mod discovery;
 mod management;

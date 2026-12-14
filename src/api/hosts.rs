@@ -198,7 +198,6 @@ pub(super) async fn route(
             let id = id.to_owned();
             tokio::spawn(async move {
                 let _guard = app.host_lock(&id).lock_owned().await;
-                app.automatic_mouse.forget(&id).await?;
                 app.pairing
                     .forget(id.clone(), app.settings.config.sunshine.get(&id).cloned())
                     .await?;

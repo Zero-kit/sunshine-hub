@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { automaticCursorState, desktopPointer, gameMouse } from "../static/player-game-mouse.js";
+import { desktopPointer, gameMouse } from "../static/player-game-mouse.js";
 
 function player(request, initialMode = "follow", stable) {
   const document = new EventTarget();
@@ -79,13 +79,11 @@ test("remembered game mode waits for a gesture before requesting capture", async
   const { mouse, surface, changeLock, states, movements } = player(() => { calls.push("lock"); });
   mouse.arm();
   mouse.arm();
-  assert.equal(mouse.armedForCapture(), true);
   assert.equal(mouse.waiting(), true);
   assert.equal(mouse.move({ movementX: 80, movementY: 50 }), true);
   assert.deepEqual(movements, []);
   assert.deepEqual(calls, []);
   await mouse.enable();
-  assert.equal(mouse.armedForCapture(), false);
   changeLock(surface);
   assert.deepEqual(calls, ["lock"]);
   assert.deepEqual(states, ["armed", "pending", "locked"]);
@@ -153,111 +151,18 @@ test("a delayed coordinate jump is dropped while a real fast turn is preserved",
   assert.deepEqual(movements, [[375, -60], [3, 2]]);
 });
 
-test("losing the host cursor state immediately prevents new capture and then releases the mode", () => {
-  let now = 0;
-  const mouse = automaticCursorState(() => now);
-  assert.equal(mouse.update("game", now, 1000), "game");
-  assert.equal(mouse.canCapture(), true);
-  assert.equal(mouse.update("unknown"), "game");
-  assert.equal(mouse.canCapture(), false);
-  now += 1000;
-  assert.equal(mouse.update(null), "game");
-  assert.equal(mouse.update("game", now, 1000), "game");
-  assert.equal(mouse.canCapture(), false);
-  assert.equal(mouse.update("game", now, 1001), "game");
-  assert.equal(mouse.canCapture(), true);
-  assert.equal(mouse.update(null), "game");
-  now += 1500;
-  assert.equal(mouse.update("game", now, 1001), "unavailable");
-  assert.equal(mouse.canCapture(), false);
-  assert.equal(mouse.desktopFallback(), false);
-  assert.equal(mouse.canSendAbsolute(true), false);
-  assert.equal(mouse.update("desktop", now, 1002), "desktop");
-  assert.equal(mouse.canCapture(), false);
-  assert.equal(mouse.update("game", now, 1003), "game");
-  assert.equal(mouse.canCapture(), true);
-  mouse.reset();
-  assert.equal(mouse.update(null), null);
-  assert.equal(mouse.canCapture(), false);
-});
-
-test("a new probe takes over immediately even if the previous probe reported more recently", () => {
-  const mouse = automaticCursorState(() => 100);
-  assert.equal(mouse.update("desktop", 100, 1002, "hub-cursor-v1"), "desktop");
-  assert.equal(mouse.update("game", 100, 1000, "hub-cursor-v2"), "game");
-  assert.equal(mouse.canCapture(), true);
-  assert.equal(mouse.update("desktop", 100, 999, "hub-cursor-v2"), "game");
-  assert.equal(mouse.canCapture(), false);
-});
-
-test("a missing desktop cursor probe falls back to absolute input without recapturing", () => {
-  for (const previous of [null, "desktop"]) {
-    let now = 0;
-    const mouse = automaticCursorState(() => now);
-    if (previous) mouse.update(previous, now, 1000);
-    assert.equal(mouse.update(null), previous);
-    now = 1499;
-    assert.equal(mouse.desktopFallback(), false);
-    now += 1;
-    assert.equal(mouse.update(null), "unavailable");
-    assert.equal(mouse.desktopFallback(), true);
-    assert.equal(mouse.canSendAbsolute(), true);
-    assert.equal(mouse.canCapture(), false);
-    mouse.remoteAction();
-    assert.equal(mouse.update("desktop", now, 1001), "desktop");
-    assert.equal(mouse.desktopFallback(), false);
-    assert.equal(mouse.canSendAbsolute(), true);
-  }
-});
-
-test("an action in desktop mode holds absolute moves until a later cursor check", () => {
-  let now = 0;
-  const mouse = automaticCursorState(() => now);
-  assert.equal(mouse.canSendAbsolute(), false);
-  mouse.update("desktop");
-  assert.equal(mouse.canSendAbsolute(), true);
-  mouse.remoteAction(false);
-  assert.equal(mouse.canSendAbsolute(), true);
-  mouse.remoteAction();
-  assert.equal(mouse.canSendAbsolute(), false);
-  now = 320;
-  mouse.update("desktop", 100);
-  assert.equal(mouse.canSendAbsolute(), false);
-  assert.equal(mouse.canSendAbsolute(true), true);
-  mouse.update("desktop", null);
-  assert.equal(mouse.canSendAbsolute(true), false);
-  mouse.update("desktop", 300);
-  assert.equal(mouse.canSendAbsolute(), true);
-
-  mouse.remoteAction();
-  assert.equal(mouse.update("game", null), "desktop");
-  assert.equal(mouse.canCapture(), false);
-  mouse.update("game", 320);
-  assert.equal(mouse.canSendAbsolute(), false);
-  assert.equal(mouse.canCapture(), true);
-  mouse.update("desktop", 320);
-  assert.equal(mouse.canSendAbsolute(), true);
-  mouse.remoteAction(false);
-  assert.equal(mouse.canSendAbsolute(), true);
-  mouse.remoteAction(true);
-  assert.equal(mouse.canSendAbsolute(), false);
-});
-
-test("browser window geometry changes defer capture and stationary desktop events are ignored", () => {
+test("browser window geometry changes defer relative movement", () => {
   const view = { screenX: 0, screenY: 0, innerWidth: 1280, innerHeight: 720 };
   let now = 100;
   const mouse = desktopPointer(view, () => now);
   assert.equal(mouse.stable(), true);
-  assert.equal(mouse.moved({ screenX: 400, screenY: 350, clientX: 400 }), true);
   view.screenX = 20;
   assert.equal(mouse.stable(), false);
-  assert.equal(mouse.moved({ screenX: 400, screenY: 350, clientX: 380 }), false);
   now += 160;
   view.innerHeight = 680;
   assert.equal(mouse.stable(), false);
   now += 180;
   assert.equal(mouse.stable(), true);
-  assert.equal(mouse.moved({ screenX: 402, screenY: 350 }), true);
 });
 
 test("a cancelled request releases a late lock and keeps the desktop mode", async () => {
@@ -270,6 +175,16 @@ test("a cancelled request releases a late lock and keeps the desktop mode", asyn
   assert.deepEqual(movements, []);
 });
 
+test("switching to a desktop mode while locking applies the new mode after unlock", async () => {
+  const { mouse, document, surface, changeLock, modes } = player(() => undefined);
+  await mouse.enable();
+  assert.equal(mouse.exit("localCursor"), true);
+  changeLock(surface);
+  assert.equal(document.pointerLockElement, null);
+  assert.equal(mouse.waiting(), false);
+  assert.deepEqual(modes, ["localCursor"]);
+});
+
 test("a local pause releases a late lock without sending movement or requesting another lock", async () => {
   const { mouse, surface, changeLock, movements, states } = player(() => undefined);
   await mouse.enable();
@@ -278,43 +193,5 @@ test("a local pause releases a late lock without sending movement or requesting 
   assert.equal(mouse.move({ movementX: 10, movementY: 2 }), true);
   assert.deepEqual(movements, []);
   assert.deepEqual(states, ["pending", "paused"]);
-  assert.equal(mouse.canResume(), false);
-});
-
-test("automatic desktop mode permits one relock after the player releases the mouse", async () => {
-  let requests = 0;
-  const { mouse, document, surface, changeLock, movements } = player(async () => {
-    if (++requests === 2) throw new DOMException("Denied", "NotAllowedError");
-  });
-  document.exitPointerLock = () => { document.pointerLockElement = null; };
-  await mouse.enable();
-  changeLock(surface);
-  mouse.exit({ resume: true });
-  assert.equal(mouse.canResume(), false);
-  changeLock(null);
-  assert.equal(mouse.canResume(), true);
-  assert.equal(mouse.move({ movementX: 10, movementY: 2 }), false);
-
-  mouse.arm();
-  await mouse.enable();
-  assert.equal(requests, 2);
-  assert.equal(mouse.canResume(), false);
   assert.equal(mouse.waiting(), true);
-  assert.deepEqual(movements, []);
-});
-
-test("browser unlocks and explicit pauses do not permit automatic relock", async () => {
-  const { mouse, surface, changeLock } = player(async () => {});
-  await mouse.enable();
-  changeLock(surface);
-  changeLock(null);
-  mouse.exit({ resume: true });
-  assert.equal(mouse.canResume(), false);
-
-  await mouse.enable();
-  changeLock(surface);
-  mouse.exit({ resume: true });
-  assert.equal(mouse.canResume(), true);
-  mouse.pause();
-  assert.equal(mouse.canResume(), false);
 });

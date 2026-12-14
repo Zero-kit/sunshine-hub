@@ -1,6 +1,6 @@
 import { mountDropdowns } from "/dropdown.js";
 import { escapeInput, shortcutInput, shortcutRoute } from "./hub-shortcuts.js";
-import { automaticCursorState, desktopPointer, gameMouse } from "./hub-game-mouse.js";
+import { desktopPointer, gameMouse } from "./hub-game-mouse.js";
 import { networkSampler } from "./hub-network.js";
 import { fittedVideoRect, videoAspect } from "./hub-player-frame.js";
 
@@ -40,8 +40,6 @@ const trackedPage = /^[0-9a-f]{32}$/.test(streamPage || "");
 const gameMousePreference = /^\d{1,10}$/.test(gatewayHost || "") ? "hub.player.gameMouse." + gatewayHost : null;
 const os = navigator.userAgentData?.platform || navigator.platform || "";
 const localPlatform = /mac/i.test(os) ? "macos" : /win/i.test(os) ? "windows" : /linux/i.test(os) ? "linux" : "unknown";
-// The Hub refreshes Sunshine's cursor state at most once every 100 ms.
-const CURSOR_POLL_MS = 115;
 // MouseEvent.button and MouseEvent.buttons use different orders for right and middle.
 const MOUSE_BUTTON_MASKS = [1, 4, 2, 8, 16];
 let hostPlatform = "unknown";
@@ -62,19 +60,12 @@ let videoDecodeUnavailable = false;
 let mouseStatusTimer;
 let gameMousePreferred = false;
 let captureClick = false;
-let streamKeyActivated = false;
-let streamClickActivated = false;
 let escapeCaptured = false;
-let escapeFallbackShown = false;
 let fullscreenRequest = 0;
 let escapeCapturePending = false;
-let automaticMouse;
-let automaticMode = null;
-let automaticTimer;
 const remoteMouseButtons = new Set();
 const localMouseButtons = new Set();
 const desktopMotion = desktopPointer(window);
-const automaticCursor = automaticCursorState();
 const networkPreference = { enabled: false, position: "right" };
 const sampler = networkSampler({
   getStream: () => streamReady ? window.app?.getStream() : null,
@@ -112,7 +103,6 @@ function sendRemoteKey(type, init) {
 }
 
 function tapRemoteEscape() {
-  if (automaticMouse) automaticCursor.remoteAction();
   const escape = { code: "Escape", key: "Escape" };
   sendRemoteKey("keydown", escape);
   sendRemoteKey("keyup", escape);
@@ -120,12 +110,8 @@ function tapRemoteEscape() {
 
 const conversion = shortcutInput(sendRemoteKey);
 const escapeKeys = escapeInput({
-  tap: () => {
-    streamKeyActivated = game?.canResume() === true;
-    tapRemoteEscape();
-  },
+  tap: tapRemoteEscape,
   hold: () => {
-    streamKeyActivated = false;
     if (!game?.pause() && document.pointerLockElement === inputSurface) {
       document.exitPointerLock();
     }
@@ -166,14 +152,6 @@ function absorbMouseEvent(event) {
   event.stopImmediatePropagation();
 }
 
-function cursorUnavailable() {
-  return automaticMouse && automaticMode === "unavailable";
-}
-
-function mouseInputWaiting() {
-  return game?.waiting() || (cursorUnavailable() && !automaticCursor.desktopFallback());
-}
-
 // The gateway listens for input on document. Let local controls handle their
 // events first, and preserve the destination of a mouse press through release.
 for (const surface of [controls, dismiss, mouseFeedback, element("player-wait")]) {
@@ -186,8 +164,6 @@ for (const surface of [controls, dismiss, mouseFeedback, element("player-wait")]
   }
 }
 window.addEventListener("mousedown", (event) => {
-  streamKeyActivated = false;
-  streamClickActivated = false;
   if (event.button === 0) captureClick = false;
   const localControl = interactive(event.target);
   if (localControl || outsideStream(event)) {
@@ -195,25 +171,16 @@ window.addEventListener("mousedown", (event) => {
     if (!localControl) event.stopPropagation();
     return;
   }
-  if (mouseInputWaiting()) {
+  if (game?.waiting()) {
     absorbMouseEvent(event);
-    if (event.button === 0 && game?.waiting() && !event.sourceCapabilities?.firesTouchEvents && overVideo(event)) {
+    if (event.button === 0 && !event.sourceCapabilities?.firesTouchEvents && overVideo(event)) {
       // This press activates pointer lock locally. Do not click or shoot remotely.
       captureClick = true;
       enableGameMouseFromGesture();
     }
     return;
   }
-  if (streamReady) {
-    remoteMouseButtons.add(event.button);
-    // A click can be the first event at this position after the cursor probe stops.
-    if (cursorUnavailable() && automaticCursor.desktopFallback() && !document.pointerLockElement) {
-      const rect = window.app?.getStreamRect();
-      if (rect?.width > 0 && rect.height > 0) {
-        input()?.sendMousePositionClientCoordinates(event.clientX, event.clientY, rect);
-      }
-    }
-  }
+  if (streamReady) remoteMouseButtons.add(event.button);
 }, true);
 window.addEventListener("mouseup", (event) => {
   if (event.button === 0 && captureClick) {
@@ -223,17 +190,13 @@ window.addEventListener("mouseup", (event) => {
   }
   localMouseButtons.delete(event.button);
   const remotePress = remoteMouseButtons.delete(event.button);
-  if (automaticMouse && remotePress && event.button === 0) {
-    streamClickActivated = event.isTrusted && overVideo(event);
-    automaticCursor.remoteAction();
-  }
   const localControl = interactive(event.target);
   if (localControl || outsideStream(event)) {
     // Finish a remote press even when the release belongs to local UI.
     if (remotePress) input()?.onMouseUp(event);
     if (!localControl) event.stopPropagation();
   } else if (streamReady && !remotePress) {
-    if (mouseInputWaiting()) absorbMouseEvent(event);
+    if (game?.waiting()) absorbMouseEvent(event);
     else event.stopPropagation();
   }
 }, true);
@@ -243,7 +206,7 @@ window.addEventListener("contextmenu", (event) => {
 window.addEventListener("wheel", (event) => {
   if (interactive(event.target)) return;
   if (outsideStream(event)) event.stopPropagation();
-  else if (mouseInputWaiting()) absorbMouseEvent(event);
+  else if (game?.waiting()) absorbMouseEvent(event);
 }, { capture: true, passive: false });
 window.addEventListener("mousemove", (event) => {
   if (remoteMouseButtons.size || localMouseButtons.size) releaseMouse(event.buttons);
@@ -255,17 +218,7 @@ window.addEventListener("mousemove", (event) => {
     event.stopPropagation();
     return;
   }
-  if (outsideStream(event)) {
-    event.stopPropagation();
-    return;
-  }
-  if (automaticMouse && streamReady && !event.sourceCapabilities?.firesTouchEvents) {
-    const physicallyMoved = desktopMotion.moved(event);
-    const dragging = remoteMouseButtons.size > 0 && event.buttons !== 0;
-    if (!desktopMotion.stable() || !physicallyMoved || !automaticCursor.canSendAbsolute(dragging)) {
-      event.stopPropagation();
-    }
-  }
+  if (outsideStream(event)) event.stopPropagation();
 }, true);
 
 function releaseMouse(buttons = 0) {
@@ -309,16 +262,7 @@ function handlePlayerEscape(event) {
 }
 
 window.addEventListener("keydown", (event) => {
-  if (event.isTrusted) streamClickActivated = false;
   if (handlePlayerEscape(event)) return;
-  if (event.isTrusted && !event.repeat) {
-    const streamAction = streamKeyboardFocused(event.target) && !event.isComposing &&
-      !["Tab", "Shift", "Control", "Meta", "Alt"].includes(event.key) &&
-      !event.ctrlKey && !event.metaKey && !event.altKey;
-    const resuming = game?.canResume() === true;
-    if (automaticMouse && streamAction) automaticCursor.remoteAction(resuming || event.key === "Escape" || event.key === "Enter");
-    streamKeyActivated = resuming && streamAction && event.key !== "Escape" && navigator.userActivation?.isActive === true;
-  }
   if (event.key !== "Escape") return;
   if (event.target === menu.querySelector(".dropdown-trigger[aria-expanded='true']")) return;
   if (!menu.hidden && !document.pointerLockElement) {
@@ -337,7 +281,6 @@ window.addEventListener("paste", routeKeyboard, { capture: true });
 window.addEventListener("blur", () => {
   escapeKeys.cancel();
   captureClick = false;
-  streamKeyActivated = false;
   game?.pause();
   releaseInput();
   releaseMouse();
@@ -345,7 +288,6 @@ window.addEventListener("blur", () => {
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) return;
   escapeKeys.cancel();
-  streamKeyActivated = false;
   game?.pause();
   releaseInput();
   releaseMouse();
@@ -358,9 +300,8 @@ preferences.addEventListener("change", () => {
 });
 
 function updateCursor() {
-  const canFollow = !cursorUnavailable() || automaticCursor.desktopFallback();
   const overStream = overVideo(lastPointer);
-  const inside = streamReady && !game?.waiting() && canFollow && !document.hidden &&
+  const inside = streamReady && !game?.waiting() && !document.hidden &&
     !document.pointerLockElement && overStream;
   document.documentElement.classList.toggle("player-hide-cursor", Boolean(inside));
 
@@ -380,8 +321,6 @@ function updateCursor() {
 function restoreCursor() {
   lastPointer = null;
   pointerOutsidePage = true;
-  streamKeyActivated = false;
-  streamClickActivated = false;
   controls.removeAttribute("data-edge-hover");
   updateCursor();
 }
@@ -409,7 +348,6 @@ window.addEventListener("pointermove", (event) => {
     lastPointer.target = document.elementFromPoint(event.clientX, event.clientY);
   }
   updateCursor();
-  if (automaticMouse && automaticMode === "game") tryAutomaticGameMouse();
 }, { capture: true, passive: true });
 document.documentElement.addEventListener("pointerleave", (event) => {
   if (event.pointerType !== "mouse" || document.pointerLockElement) return;
@@ -433,7 +371,7 @@ document.addEventListener("pointerlockchange", () => {
   toggle.hidden = locked;
   updateCursor();
 });
-function enableGameMouse() {
+function enableGameMouseFromGesture() {
   if (!streamReady || !game) return;
   releaseInput();
   releaseMouse();
@@ -441,29 +379,15 @@ function enableGameMouse() {
   inputSurface.focus({ preventScroll: true });
   game.enable();
   window.app?.onUserInteraction?.();
-}
-function enableGameMouseFromGesture() {
-  enableGameMouse();
   requestEscapeCapture();
 }
-lock.addEventListener("click", () => {
-  stopAutomaticMouse();
-  enableGameMouseFromGesture();
-});
+lock.addEventListener("click", enableGameMouseFromGesture);
 resumeMouse.addEventListener("click", enableGameMouseFromGesture);
-function useDesktopMouse() {
-  stopAutomaticMouse();
+function useDesktopMouse(mode) {
   rememberGameMouse(false);
-  game?.exit();
+  return game?.exit(mode);
 }
-element("player-desktop-mouse").addEventListener("click", useDesktopMouse);
-
-function selectAutomaticDesktopMouse() {
-  const viewer = window.app;
-  if (viewer?.getInputConfig?.()?.mouseMode !== "follow" && viewer?.getInputConfig) {
-    viewer.setInputConfig({ ...viewer.getInputConfig(), mouseMode: "follow" });
-  }
-}
+element("player-desktop-mouse").addEventListener("click", () => useDesktopMouse());
 
 function lockedMouseMessage() {
   if (escapeCaptured) return "短按 Esc 发给游戏 · 长按 Esc 退出控制";
@@ -471,39 +395,26 @@ function lockedMouseMessage() {
 }
 
 function announceGameMouse(state) {
-  const visibleState = cursorUnavailable() ? "unavailable" : state;
-  const needsManualMouse = visibleState === "unavailable" && !automaticCursor.desktopFallback();
   const messages = {
     armed: "点一下画面接管鼠标",
     pending: "正在锁定鼠标…",
     locked: lockedMouseMessage(),
     paused: escapeCaptured ? "点一下画面继续控鼠" : "鼠标已释放，可直接向游戏发送 Esc",
     desktop: "已恢复桌面鼠标",
-    unavailable: needsManualMouse ? "自动鼠标暂不可用，已释放光标。" : "自动鼠标暂不可用，已切到桌面鼠标。",
     error: "鼠标未锁定，请再点一下画面。",
     unsupported: "此浏览器不支持锁定鼠标，请换用支持鼠标锁定的浏览器。",
   };
   clearTimeout(mouseStatusTimer);
-  if (state === "locked" && !automaticMouse) rememberGameMouse(true);
-  mouseStatus.textContent = messages[visibleState];
-  const showEscapeFallback = visibleState === "locked" && !escapeCaptured && !escapeFallbackShown;
-  if (showEscapeFallback) escapeFallbackShown = true;
-  const routineSwitch = automaticMouse && !showEscapeFallback &&
-    (visibleState === "pending" || visibleState === "locked" || visibleState === "desktop");
-  mouseFeedback.hidden = !streamReady || routineSwitch;
-  const showPauseActions = ["armed", "paused", "error"].includes(visibleState);
-  pausedMouseActions.hidden = !showPauseActions && !needsManualMouse;
-  pausedEscape.hidden = resumeMouse.hidden = !showPauseActions;
-  if (visibleState === "locked" || visibleState === "desktop" || visibleState === "unsupported" ||
-      (visibleState === "unavailable" && !needsManualMouse)) {
+  if (state === "locked") rememberGameMouse(true);
+  mouseStatus.textContent = messages[state];
+  mouseFeedback.hidden = !streamReady;
+  const showPauseActions = ["armed", "paused", "error"].includes(state);
+  pausedMouseActions.hidden = !showPauseActions;
+  if (["locked", "desktop", "unsupported"].includes(state)) {
     mouseStatusTimer = setTimeout(() => { mouseFeedback.hidden = true; }, 3500);
   }
   syncInputSettings();
   updateCursor();
-  if (state === "desktop" && automaticMouse && streamReady) {
-    selectAutomaticDesktopMouse();
-    if (automaticMode === "game") tryAutomaticGameMouse();
-  }
 }
 function exitPlayerFullscreen() {
   window.app?.markManualFullscreenExitRequested?.();
@@ -637,16 +548,16 @@ for (const [select, name] of [[mouseMode, "mouseMode"], [touchMode, "touchMode"]
     const app = window.app;
     if (!streamReady || !app) return;
     if (name === "mouseMode" && select.value === "relative") {
-      stopAutomaticMouse();
       syncInputSettings();
       enableGameMouseFromGesture();
       return;
     }
     const value = select.value;
-    if (name === "mouseMode") useDesktopMouse();
     releaseInput();
     releaseMouse();
-    app.setInputConfig({ ...app.getInputConfig(), [name]: value });
+    if (name !== "mouseMode" || !useDesktopMouse(value)) {
+      app.setInputConfig({ ...app.getInputConfig(), [name]: value });
+    }
     syncInputSettings();
   });
 }
@@ -766,16 +677,9 @@ function paint(state, message, help) {
   if (!streamReady) {
     escapeKeys.cancel();
     mouseFeedback.hidden = true;
-    automaticCursor.reset();
-    automaticMode = null;
-    delete document.body.dataset.automaticMouse;
     game?.exit();
-  } else {
-    if (automaticMouse === undefined && gatewayHost && matchMedia("(any-pointer: fine)").matches) {
-      startCursorPolling();
-    } else if (automaticMouse === false && gameMousePreferred && matchMedia("(any-pointer: fine)").matches) {
-      game?.arm();
-    }
+  } else if (gameMousePreferred && matchMedia("(any-pointer: fine)").matches) {
+    game?.arm();
   }
   if (message) element("player-message").textContent = message;
   if (help) element("player-help").textContent = help;
@@ -925,89 +829,4 @@ if (gatewayHost) {
     element("player-host").textContent = context.name;
     document.title = context.name + " · 网页串流";
   }).catch(() => {});
-}
-
-function stopAutomaticMouse() {
-  if (cursorUnavailable()) mouseFeedback.hidden = true;
-  automaticMouse = false;
-  automaticMode = null;
-  automaticCursor.reset();
-  clearTimeout(automaticTimer);
-  delete document.body.dataset.automaticMouse;
-}
-
-function startCursorPolling() {
-  if (automaticTimer === undefined) automaticTimer = setTimeout(pollCursorState, 0);
-}
-
-function tryAutomaticGameMouse() {
-  if (!automaticCursor.canCapture()) return;
-  const stable = desktopMotion.stable();
-  const overStream = overVideo(lastPointer);
-  // A key sent to the focused stream can close a remote menu while the mouse
-  // stays still, so the player may have no current pointer coordinates.
-  if (game && stable && !localMouseButtons.size && !remoteMouseButtons.size &&
-      streamReady && !document.pointerLockElement && document.hasFocus() && !document.hidden &&
-      !controls.hasAttribute("data-edge-hover") &&
-      menu.hidden && !interactive(document.activeElement) && overlay.classList.contains("modal-disabled") &&
-      (overStream || (streamKeyActivated && !lastPointer))) {
-    game.arm();
-    const canResume = game.canResume();
-    if (canResume || (streamClickActivated && game.armedForCapture() && navigator.userActivation?.isActive)) {
-      streamClickActivated = false;
-      enableGameMouse();
-    }
-  }
-}
-
-function followCursorState(status, requestedAt) {
-  if (!streamReady || !game || !automaticMouse) return;
-  // The Hub reports how far before this request it started the upstream check.
-  // Use the browser's request clock as a lower bound without synchronizing clocks.
-  const age = status?.checked_before_request_ms;
-  const checkedAt = Number.isFinite(age) && age >= 0 ? requestedAt - age : null;
-  const sampleAt = Number.isSafeInteger(status?.sample_at) ? status.sample_at : null;
-  const next = automaticCursor.update(status?.mode, checkedAt, sampleAt, status?.probe_version);
-  if (!next) return;
-  const previous = automaticMode;
-  automaticMode = next;
-  document.body.dataset.automaticMouse = next;
-  if (automaticMode === "game") {
-    if (previous === "unavailable") mouseFeedback.hidden = true;
-    tryAutomaticGameMouse();
-  } else if (next !== previous) {
-    if (previous === "game") releaseMouse();
-    if (next === "unavailable") announceGameMouse("unavailable");
-    else if (previous === "unavailable") mouseFeedback.hidden = true;
-    if (!game.exit({ resume: true })) selectAutomaticDesktopMouse();
-  }
-}
-
-async function pollCursorState() {
-  if (automaticMouse === false) return;
-  const requestedAt = performance.now();
-  if (streamReady && !document.hidden) {
-    let status;
-    const controller = new AbortController();
-    const deadline = setTimeout(() => controller.abort(), 1200);
-    try {
-      const response = await fetch("/watch/cursor-state?hostId=" + encodeURIComponent(gatewayHost), { signal: controller.signal });
-      if (response.ok) status = await response.json();
-    } catch {} finally { clearTimeout(deadline); }
-    if (automaticMouse === undefined && typeof status?.enabled === "boolean") {
-      automaticMouse = status.enabled;
-      if (!automaticMouse && gameMousePreferred) game?.arm();
-    }
-    if (automaticMouse && status?.setup_failed) {
-      stopAutomaticMouse();
-      releaseMouse();
-      if (!game?.exit()) selectAutomaticDesktopMouse();
-    }
-    if (automaticMouse) followCursorState(status, requestedAt);
-  }
-  if (automaticMouse !== false) {
-    // Count request time as part of the interval while keeping the requests serial.
-    const delay = Math.max(0, CURSOR_POLL_MS - (performance.now() - requestedAt));
-    automaticTimer = setTimeout(pollCursorState, delay);
-  }
 }
